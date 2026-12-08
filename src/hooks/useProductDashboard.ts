@@ -1,7 +1,15 @@
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useOrg } from "@/contexts/OrgContext";
-import { startOfMonth, format } from "date-fns";
+
+const REPAIR_STAGES = new Set([
+  "rework",
+  "build_repair",
+  "self_healing",
+  "build_self_healing",
+  "autonomous_build_repair",
+  "fix_orchestrator",
+]);
 
 export interface ProductDashboardKPIs {
   totalInitiatives: number;
@@ -23,7 +31,10 @@ export function useProductDashboard() {
     queryKey: ["product-dashboard", currentOrg?.id],
     queryFn: async () => {
       if (!currentOrg) throw new Error("No org");
-      const monthStart = format(startOfMonth(new Date()), "yyyy-MM-dd'T'HH:mm:ss");
+      const now = new Date();
+      const monthStart = new Date(
+        Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1, 0, 0, 0, 0)
+      ).toISOString();
 
       const [initRes, jobsRes, outputsRes, obsRes] = await Promise.all([
         supabase
@@ -32,7 +43,8 @@ export function useProductDashboard() {
           .eq("organization_id", currentOrg.id),
         supabase
           .from("initiative_jobs")
-          .select("id, stage, status, cost_usd")
+          .select("id, initiative_id, stage, status, cost_usd, initiatives!inner(organization_id)")
+          .eq("initiatives.organization_id", currentOrg.id)
           .gte("created_at", monthStart),
         supabase
           .from("agent_outputs")
@@ -46,15 +58,12 @@ export function useProductDashboard() {
       ]);
 
       const inits = initRes.data ?? [];
-      const jobs = jobsRes.data ?? [];
+      const orgJobs = jobsRes.data ?? [];
       const outputs = outputsRes.data ?? [];
       const obs = obsRes.data ?? [];
 
-      // Filter jobs to this org's initiatives
-      const initIds = new Set(inits.map((i) => i.id));
-      const orgJobs = jobs.filter((j: any) => initIds.has(j.initiative_id));
-
-      const completedJobs = orgJobs.filter((j) => j.status === "completed").length;
+      const isSucceeded = (status: string) => status === "completed" || status === "success";
+      const completedJobs = orgJobs.filter((j) => isSucceeded(j.status)).length;
       const pipelineSuccessRate = orgJobs.length > 0 ? (completedJobs / orgJobs.length) * 100 : 0;
 
       const avgDeploy = obs.length > 0
@@ -64,16 +73,23 @@ export function useProductDashboard() {
         ? obs.reduce((s, o) => s + Number(o.automatic_repair_success_rate), 0) / obs.length
         : 0;
 
-      const deployJobs = orgJobs.filter((j) => ["publish", "deploy"].includes(j.stage) && j.status === "completed");
-      const repairJobs = orgJobs.filter((j) => ["rework", "build_repair", "self_healing"].includes(j.stage));
+      const deployJobs = orgJobs.filter((j) => ["publish", "deploy"].includes(j.stage) && isSucceeded(j.status));
+      const repairJobs = orgJobs.filter((j) => REPAIR_STAGES.has(j.stage));
+
+      const initsWithWorkerJobs = new Set(
+        orgJobs.filter((j) => j.stage === "execution_worker").map((j) => j.initiative_id)
+      );
+      const billableJobs = orgJobs.filter(
+        (j) => !(j.stage === "execution_orchestrator" && initsWithWorkerJobs.has(j.initiative_id))
+      );
 
       return {
         totalInitiatives: inits.length,
-        deployedCount: inits.filter((i) => i.stage_status === "deployed").length,
+        deployedCount: inits.filter((i) => i.stage_status === "deployed" || i.stage_status === "published").length,
         pipelineSuccessRate: Math.round(pipelineSuccessRate * 10) / 10,
         deploySuccessRate: Math.round(avgDeploy * 10) / 10,
         repairSuccessRate: Math.round(avgRepair * 10) / 10,
-        monthlyCost: orgJobs.reduce((s, j) => s + (Number(j.cost_usd) || 0), 0),
+        monthlyCost: billableJobs.reduce((s, j) => s + (Number(j.cost_usd) || 0), 0),
         tokensUsed: outputs.reduce((s, o) => s + (o.tokens_used ?? 0), 0),
         totalRuns: orgJobs.length,
         totalDeployments: deployJobs.length,

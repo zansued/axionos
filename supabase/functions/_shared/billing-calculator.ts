@@ -33,6 +33,7 @@ const PAGE_SIZE = 1000;
 const REPAIR_STAGES = new Set([
   "rework",
   "build_repair",
+  "build_self_healing",
   "self_healing",
   "autonomous_build_repair",
   "fix_orchestrator",

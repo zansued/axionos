@@ -1,5 +1,11 @@
-import { Route } from "react-router-dom";
+import { Route, Navigate, useParams } from "react-router-dom";
 import { LegacyRedirect } from "./guards";
+
+function LegacyProjectRedirect() {
+  const { id } = useParams<{ id: string }>();
+  const target = id ? `/builder/projects/${encodeURIComponent(id)}` : "/builder/projects";
+  return <Navigate to={target} replace />;
+}
 
 export function LegacyRedirects() {
   return (
@@ -14,16 +20,16 @@ export function LegacyRedirects() {
       <Route path="/builder/policy-controls" element={<LegacyRedirect to="/owner/policy-controls" />} />
       <Route path="/builder/action-center" element={<LegacyRedirect to="/owner/action-center" />} />
       <Route path="/builder/system-intelligence" element={<LegacyRedirect to="/owner/system-intelligence" />} />
-      <Route path="/builder/project/:id" element={<LegacyRedirect to="/builder/projects" />} />
+      <Route path="/builder/project/:id" element={<LegacyProjectRedirect />} />
 
       {/* Root-level legacy redirects */}
       <Route path="/initiatives" element={<LegacyRedirect to="/builder/projects" />} />
-      <Route path="/stories" element={<LegacyRedirect to="/builder/projects" />} />
-      <Route path="/kanban" element={<LegacyRedirect to="/builder/projects" />} />
-      <Route path="/code" element={<LegacyRedirect to="/builder/projects" />} />
-      <Route path="/artifacts" element={<LegacyRedirect to="/builder/projects" />} />
+      <Route path="/stories" element={<LegacyRedirect to="/builder/stories" />} />
+      <Route path="/kanban" element={<LegacyRedirect to="/builder/kanban" />} />
+      <Route path="/code" element={<LegacyRedirect to="/builder/code" />} />
+      <Route path="/artifacts" element={<LegacyRedirect to="/builder/artifacts" />} />
       <Route path="/projects" element={<LegacyRedirect to="/builder/projects" />} />
-      <Route path="/project/:id" element={<LegacyRedirect to="/builder/projects" />} />
+      <Route path="/project/:id" element={<LegacyProjectRedirect />} />
       <Route path="/agents" element={<LegacyRedirect to="/builder/agents" />} />
       <Route path="/delivery" element={<LegacyRedirect to="/builder/pipelines" />} />
       <Route path="/pipelines" element={<LegacyRedirect to="/builder/pipelines" />} />
@@ -48,9 +54,9 @@ export function LegacyRedirects() {
       <Route path="/validation-analytics" element={<LegacyRedirect to="/builder/validation-analytics" />} />
       <Route path="/throughput-metrics" element={<LegacyRedirect to="/builder/throughput-metrics" />} />
       <Route path="/logs-explorer" element={<LegacyRedirect to="/builder/logs-explorer" />} />
-      <Route path="/governance-overview" element={<LegacyRedirect to="/builder/governance-overview" />} />
-      <Route path="/pending-approvals" element={<LegacyRedirect to="/builder/pending-approvals" />} />
-      <Route path="/policy-controls" element={<LegacyRedirect to="/builder/policy-controls" />} />
+      <Route path="/governance-overview" element={<LegacyRedirect to="/owner/governance-overview" />} />
+      <Route path="/pending-approvals" element={<LegacyRedirect to="/owner/pending-approvals" />} />
+      <Route path="/policy-controls" element={<LegacyRedirect to="/owner/policy-controls" />} />
       <Route path="/agent-detail" element={<LegacyRedirect to="/builder/agent-detail" />} />
       <Route path="/agent-performance" element={<LegacyRedirect to="/builder/agent-performance" />} />
       <Route path="/agent-memory" element={<LegacyRedirect to="/builder/agent-memory" />} />

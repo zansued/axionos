@@ -121,7 +121,7 @@ export default function MetaAgents() {
       return data;
     },
     onSuccess: (data) => {
-      const parts = [];
+      const parts: string[] = [];
       if (data.recommendations_created > 0) parts.push(`${data.recommendations_created} created`);
       if (data.quality_suppressed > 0) parts.push(`${data.quality_suppressed} suppressed`);
       if (data.duplicates_skipped > 0) parts.push(`${data.duplicates_skipped} deduplicated`);

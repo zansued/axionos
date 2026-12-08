@@ -34,19 +34,27 @@ function StatusDot({ status }: { status: "healthy" | "warning" | "critical" | "i
   );
 }
 
-/** Visual badge for mock/simulated metrics */
+/** Visual badge for mock/unconnected or calculated metrics */
 function SourceBadge({ metric }: { metric: Metric }) {
   if (metric.source === "mock") {
+    const isUnconnected = metric.value === "—";
     return (
       <TooltipProvider>
         <Tooltip>
           <TooltipTrigger asChild>
-            <Badge variant="outline" className="text-[8px] px-1 py-0 border-warning/30 text-warning/70 font-normal ml-1">
-              Simulated
+            <Badge
+              variant="outline"
+              className={
+                isUnconnected
+                  ? "text-[8px] px-1 py-0 border-border/60 text-muted-foreground font-normal ml-1"
+                  : "text-[8px] px-1 py-0 border-warning/30 text-warning/70 font-normal ml-1"
+              }
+            >
+              {isUnconnected ? "Not connected" : "Simulated"}
             </Badge>
           </TooltipTrigger>
-          <TooltipContent side="top" className="max-w-[200px] text-xs">
-            {metric.explanation || "This metric is using placeholder data."}
+          <TooltipContent side="top" className="max-w-[220px] text-xs">
+            {metric.explanation || "External telemetry source is not connected."}
           </TooltipContent>
         </Tooltip>
       </TooltipProvider>
@@ -117,34 +125,47 @@ export function SystemStatusBar() {
   const latency = getMetric("system_latency");
   const incident = getMetric("last_incident");
 
-  const isMock = uptime?.source === "mock";
+  const hasExternalTelemetry =
+    uptime !== undefined && uptime.value !== "—" && uptime.source !== "mock";
 
   return (
     <motion.div variants={item}>
       <Card className="border-border/40 bg-card/80">
         <CardContent className="py-3 px-4">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-6">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-4 sm:gap-6">
               <div className="flex items-center gap-2">
-                <StatusDot status="healthy" />
-                <span className="text-xs font-medium">System Operational</span>
+                <StatusDot status={hasExternalTelemetry ? "healthy" : "idle"} />
+                <span className="text-xs font-medium">
+                  {hasExternalTelemetry ? "System Operational" : "Pipeline Telemetry"}
+                </span>
               </div>
-              <Separator orientation="vertical" className="h-4" />
-              <div className="flex items-center gap-4 text-xs text-muted-foreground">
+              <Separator orientation="vertical" className="hidden sm:block h-4" />
+              <div className="flex flex-wrap items-center gap-4 text-xs text-muted-foreground">
                 <span>Uptime: {uptime?.value ?? "—"}</span>
                 <span>Latency: {latency?.value ?? "—"}</span>
                 <span>Last incident: {incident?.value ?? "—"}</span>
               </div>
             </div>
             <div className="flex items-center gap-2">
-              {isMock && (
-                <Badge variant="outline" className="text-[8px] px-1 py-0 border-warning/30 text-warning/70 font-normal">
-                  Simulated
+              {hasExternalTelemetry ? (
+                <Badge variant="outline" className="text-[10px] border-success/30 text-success">
+                  All Systems Normal
                 </Badge>
+              ) : (
+                <TooltipProvider>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Badge variant="outline" className="text-[10px] border-border/60 text-muted-foreground font-normal cursor-help">
+                        Telemetria externa não conectada
+                      </Badge>
+                    </TooltipTrigger>
+                    <TooltipContent side="top" className="max-w-[240px] text-xs">
+                      {uptime?.explanation || "External runtime monitor is not yet connected. Pipeline metrics below reflect real organization jobs."}
+                    </TooltipContent>
+                  </Tooltip>
+                </TooltipProvider>
               )}
-              <Badge variant="outline" className="text-[10px] border-success/30 text-success">
-                All Systems Normal
-              </Badge>
             </div>
           </div>
         </CardContent>
@@ -200,7 +221,13 @@ export function KPIGrid() {
       />
       <MetricCard
         title="Monthly Cost"
-        value={cost?.value !== undefined && cost?.value !== "—" ? `$${Number(cost.value).toFixed(2)}` : "—"}
+        value={
+          cost?.value !== undefined &&
+          cost.value !== "—" &&
+          Number.isFinite(Number(cost.value))
+            ? `$${Number(cost.value).toFixed(2)}`
+            : "—"
+        }
         subtitle="accumulated"
         icon={Cpu}
         trend={cost?.trend}

@@ -71,6 +71,11 @@ export default function ImprovementBenchmarks() {
               <p className="text-sm text-muted-foreground mt-1">Governed benchmarking of improvement candidates with human-reviewed promotion decisions.</p>
             </div>
 
+            <div className="flex items-center gap-2.5 rounded-lg border border-warning/30 bg-warning/10 px-3.5 py-2.5 text-xs text-warning">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              <span>Dados de demonstração — módulo em desenvolvimento (sem telemetria ao vivo conectada).</span>
+            </div>
+
             {/* KPI Cards */}
             <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
               <Card className="border-border/50">

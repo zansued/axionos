@@ -53,6 +53,7 @@ interface ConsolidatedCallParams {
     developer: string;
     integrationAgent: string;
   };
+  abortSignal?: AbortSignal;
 }
 
 interface ConsolidatedResult {
@@ -100,7 +101,7 @@ FASE 2 — IMPLEMENTAÇÃO (retorne apenas isto):
 - Use componentes de @/components/ui/* + Tailwind para frontend
 ${guardrailsBlock}`,
     params.baseContext,
-    false, 3, false, "execution", undefined, undefined, true, // skipEfficiency
+    false, 3, false, "execution", undefined, undefined, true, params.abortSignal, // skipEfficiency
   );
 
   totalTokens += mergedResult.tokens;
@@ -143,7 +144,7 @@ REGRA: Retorne APENAS o conteúdo do arquivo, sem markdown, sem \`\`\`, sem expl
 ## Arquivos já gerados (para verificar imports):\n${params.contextStr || "(nenhum)"}
 
 Verifique integração e retorne o código final (corrigido se necessário).`,
-    false, 3, false, "execution", undefined, undefined, true,
+    false, 3, false, "execution", undefined, undefined, true, params.abortSignal,
   );
 
   totalTokens += integrationResult.tokens;

@@ -296,7 +296,7 @@ export default function MetaArtifacts() {
                             <span>•</span>
                             <span>{new Date(art.created_at as string).toLocaleDateString()}</span>
                           </div>
-                          {art.review_notes && (
+                          {Boolean(art.review_notes) && (
                             <p className="text-xs text-muted-foreground mt-2 italic border-l-2 border-border pl-2">
                               Review: {art.review_notes as string}
                             </p>

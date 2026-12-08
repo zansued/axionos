@@ -247,12 +247,13 @@ function simulateValidation(type: string, outputText: string): { pass: boolean; 
         pass: Math.random() > 0.25,
         logs: `Integration check...\nAPI endpoints: ${Math.random() > 0.3 ? "reachable" : "unreachable"}\nDatabase: connected\nDependencies: ${Math.random() > 0.2 ? "compatible" : "conflict detected"}`,
       };
-    case "cost":
+    case "cost": {
       const estimatedCost = (Math.random() * 0.5 + 0.01).toFixed(4);
       return {
         pass: true,
         logs: `Cost simulation:\n- Tokens estimados: ${Math.floor(Math.random() * 5000 + 500)}\n- Custo estimado: $${estimatedCost}\n- Impacto mensal projetado: $${(Number(estimatedCost) * 30).toFixed(2)}\n- Recomendação: ${Number(estimatedCost) > 0.3 ? "Considere otimizar prompts" : "Custo aceitável"}`,
       };
+    }
     default:
       return { pass: true, logs: "Validação concluída." };
   }

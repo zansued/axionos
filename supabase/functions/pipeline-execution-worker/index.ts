@@ -258,6 +258,7 @@ ${budgetResult.assembledContext}`;
           developer: effectiveDev.name,
           integrationAgent: effectiveIntegration.name,
         },
+        abortSignal: wallClockController.signal,
       });
 
       codeContent = consolidated.codeContent;

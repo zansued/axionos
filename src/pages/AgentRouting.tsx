@@ -60,6 +60,11 @@ export default function AgentRouting() {
               <p className="text-sm text-muted-foreground mt-1">Context-aware capability routing decisions with explainability, fallback paths, and governance audit.</p>
             </div>
 
+            <div className="flex items-center gap-2.5 rounded-lg border border-warning/30 bg-warning/10 px-3.5 py-2.5 text-xs text-warning">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              <span>Dados de demonstração — módulo em desenvolvimento (sem telemetria ao vivo conectada).</span>
+            </div>
+
             {/* KPI Cards */}
             <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3">
               <Card className="border-border/50">

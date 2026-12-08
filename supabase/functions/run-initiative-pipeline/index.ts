@@ -1,3 +1,8 @@
+/**
+ * @deprecated Monolithic legacy pipeline endpoint superseded by the modular `pipeline-*` Edge Functions.
+ * Retained only as a fallback for `PipelineContext.tsx` and `initiative-stall-recovery` until Phase 3
+ * server-side `AUTO_CHAIN` replaces it.
+ */
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { enforceUsageLimits } from "../_shared/usage-limit-enforcer.ts";
 import { handleCors, errorResponse, notFoundOrForbiddenResponse } from "../_shared/cors.ts";

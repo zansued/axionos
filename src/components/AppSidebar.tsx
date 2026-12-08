@@ -1,8 +1,8 @@
 // AppSidebar – framer-motion sidebar with click-to-toggle, mode switcher, and role-aware nav.
 // Owner Mode renders collapsible domain groups; Builder Mode renders flat nav.
 
-import { useState, useMemo } from "react";
-import axionLogo from "@/assets/axion-logo.svg";
+import { useState, useMemo, useEffect } from "react";
+import axionLogo from "@/assets/axion-logo.png";
 import { useNavigate, useLocation } from "react-router-dom";
 import { LogOut, ChevronLeft, ChevronDown, ChevronRight, Settings } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
@@ -19,6 +19,7 @@ import {
 import {
   CANONICAL_ROLE_LABELS,
   CANONICAL_ROLE_BADGE_STYLES,
+  canAccessRoute,
   type NavItem,
 } from "@/lib/permissions";
 import {
@@ -130,8 +131,8 @@ function OwnerDomainSection({
   const groupSubtitle = group.subtitleKey ? t(group.subtitleKey) : group.subtitle;
 
   // Auto-expand when navigating into a group
-  useMemo(() => {
-    if (hasActiveRoute && !isOpen) setIsOpen(true);
+  useEffect(() => {
+    if (hasActiveRoute) setIsOpen(true);
   }, [hasActiveRoute]);
 
   if (collapsed) {
@@ -201,7 +202,7 @@ export function AppSidebar() {
   const [activeSurface, setActiveSurface] = useState<SurfaceId>(routeSurface);
 
   // Sync surface when route changes
-  useMemo(() => {
+  useEffect(() => {
     setActiveSurface(routeSurface);
   }, [routeSurface]);
 
@@ -215,11 +216,16 @@ export function AppSidebar() {
     }
   }, [activeSurface, navGroups]);
 
-  // Get grouped routes for owner mode
+  // Get grouped routes for owner mode, filtered by canonicalRole so tenant_owner never sees <P> routes
   const ownerGroups = useMemo(() => {
     if (activeSurface !== "owner") return [];
-    return getGroupedSidebarRoutes("owner");
-  }, [activeSurface]);
+    return getGroupedSidebarRoutes("owner")
+      .map(({ group, items }) => ({
+        group,
+        items: items.filter((r) => canAccessRoute(canonicalRole, r.path)),
+      }))
+      .filter(({ items }) => items.length > 0);
+  }, [activeSurface, canonicalRole]);
 
   const surfaceMeta = getSurfaceMetadata(activeSurface);
   const roleBadgeLabel = CANONICAL_ROLE_LABELS[canonicalRole];
@@ -231,7 +237,13 @@ export function AppSidebar() {
     if (targetNav?.length > 0) {
       navigate(targetNav[0].url);
     } else {
-      navigate(surface === "owner" ? "/owner/system-health" : "/builder/dashboard");
+      navigate(
+        surface === "owner"
+          ? canAccessRoute(canonicalRole, "/owner/system-health")
+            ? "/owner/system-health"
+            : "/owner/billing"
+          : "/builder/dashboard"
+      );
     }
   };
 

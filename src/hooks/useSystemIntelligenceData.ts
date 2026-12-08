@@ -146,7 +146,7 @@ async function fetchIntelligenceData(orgId: string) {
   // ── 5. Delivery Progress ──
   const initiatives = initiativesRes.data ?? [];
   const orgStoryIds = new Set(initiatives.map(i => i.id));
-  const orgStories = (storiesRes.data ?? []).filter(s => orgStoryIds.has(s.initiative_id));
+  const orgStories = (storiesRes.data ?? []).filter(s => s.initiative_id !== null && orgStoryIds.has(s.initiative_id));
   if (initiatives.length > 0) {
     dataSourcesActive++;
     const completed = initiatives.filter(i => i.stage_status === "completed").length;

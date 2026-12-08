@@ -258,6 +258,8 @@ const translations = {
     "route.acquisitionRoi": "ROI de Aquisição",
     "route.agentSwarm": "Enxame de Agentes",
     "route.changeTracking": "Rastreamento de Mudanças",
+    "route.billing": "Planos e Uso",
+    "route.audit": "Logs de Auditoria",
 
     // ─── Route Descriptions (Owner) ───
     "routeDesc.cognitiveArchitecture": "Visualização do loop de inteligência vivo",
@@ -289,6 +291,8 @@ const translations = {
     "routeDesc.acquisitionRoi": "Eficiência de aprendizado e retorno sobre investimento",
     "routeDesc.agentSwarm": "Coordenação multi-agente",
     "routeDesc.changeTracking": "Ciclo de vida de aplicação de mudanças de governança",
+    "routeDesc.billing": "Planos, limites de uso e créditos",
+    "routeDesc.audit": "Trilha de auditoria e eventos da organização",
     "routeDesc.platformSettings": "Configurações da plataforma",
 
     // ─── Breadcrumbs ───
@@ -579,6 +583,8 @@ const translations = {
     "route.acquisitionRoi": "Acquisition ROI",
     "route.agentSwarm": "Agent Swarm",
     "route.changeTracking": "Change Tracking",
+    "route.billing": "Billing & Usage",
+    "route.audit": "Audit Logs",
 
     // ─── Route Descriptions (Owner) ───
     "routeDesc.cognitiveArchitecture": "Living intelligence loop visualization",
@@ -610,6 +616,8 @@ const translations = {
     "routeDesc.acquisitionRoi": "Learning efficiency & return on investment",
     "routeDesc.agentSwarm": "Multi-agent coordination",
     "routeDesc.changeTracking": "Downstream application lifecycle for governance changes",
+    "routeDesc.billing": "Plans, usage limits & credits",
+    "routeDesc.audit": "Organization audit trail & events",
     "routeDesc.platformSettings": "Platform settings",
 
     // ─── Breadcrumbs ───

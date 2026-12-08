@@ -145,7 +145,8 @@ export function SurfaceSwitcher({
   const [hovered, setHovered] = React.useState<SurfaceId | null>(null);
   const dropdownRef = React.useRef<HTMLDivElement>(null);
 
-  useClickAway(dropdownRef as React.RefObject<HTMLElement>, () => setIsOpen(false));
+  const closeDropdown = React.useCallback(() => setIsOpen(false), []);
+  useClickAway(dropdownRef as React.RefObject<HTMLElement>, closeDropdown);
 
   const selectedSurface =
     allowedSurfaces.find((s) => s.id === activeSurface) ?? allowedSurfaces[0];
@@ -181,13 +182,20 @@ export function SurfaceSwitcher({
     );
   }
 
-  // Collapsed mode: icon chip
+  // Collapsed mode: icon chip cycles directly to the next allowed surface
   if (collapsed) {
+    const currentIndex = allowedSurfaces.findIndex((s) => s.id === selectedSurface.id);
+    const nextSurface = allowedSurfaces[(currentIndex + 1) % allowedSurfaces.length];
     return (
       <button
         type="button"
-        onClick={() => setIsOpen((v) => !v)}
-        className="mx-auto flex h-8 w-8 items-center justify-center rounded-lg transition-colors hover:bg-sidebar-accent"
+        onClick={() => {
+          setIsOpen(false);
+          onSurfaceChange(nextSurface.id);
+        }}
+        title={`${t(selectedSurface.labelKey)} → ${t(nextSurface.labelKey)}`}
+        aria-label={`${t(selectedSurface.labelKey)} — ${t(nextSurface.labelKey)}`}
+        className="mx-auto flex h-8 w-8 items-center justify-center rounded-lg transition-colors hover:bg-sidebar-accent cursor-pointer"
         style={{ backgroundColor: `hsl(var(${selectedSurface.colorVar}) / 0.12)` }}
       >
         <selectedSurface.icon

@@ -7,30 +7,15 @@ import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Shield, ShieldAlert, ArrowRightLeft, Eye, AlertTriangle, CheckCircle2, XCircle, Lock, Unlock } from "lucide-react";
+import { Shield, ShieldAlert, ArrowRightLeft, Eye, AlertTriangle, CheckCircle2, XCircle, Lock } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useOrg } from "@/contexts/OrgContext";
+import type { Database } from "@/integrations/supabase/types";
 
-// Mock data for display when no real data exists
-const MOCK_BOUNDARIES = [
-  { id: "1", boundary_code: "TENANT-CORE", source_scope: "tenant_alpha", target_scope: "tenant_beta", boundary_type: "hard", boundary_status: "active", description: "Hard isolation between tenant workspaces" },
-  { id: "2", boundary_code: "DOMAIN-LEARN", source_scope: "learning_layer", target_scope: "execution_kernel", boundary_type: "controlled", boundary_status: "active", description: "Controlled boundary for learning signals to execution" },
-  { id: "3", boundary_code: "METRICS-AGG", source_scope: "workspace_ops", target_scope: "platform_analytics", boundary_type: "aggregate_only", boundary_status: "active", description: "Aggregate-only metrics sharing" },
-  { id: "4", boundary_code: "ADVISORY-FEED", source_scope: "calibration_layer", target_scope: "strategy_evolution", boundary_type: "advisory", boundary_status: "active", description: "Advisory boundary for calibration recommendations" },
-];
-
-const MOCK_TRANSFERS = [
-  { id: "1", signal_type: "performance_metrics", transfer_decision: "transformed", transformation_type: "aggregation", reason_summary: "Policy requires aggregation before crossing.", source_entity: "workspace_ops", target_entity: "platform_analytics", created_at: new Date().toISOString() },
-  { id: "2", signal_type: "error_patterns", transfer_decision: "allowed", transformation_type: null, reason_summary: "Policy allows this transfer.", source_entity: "learning_layer", target_entity: "execution_kernel", created_at: new Date().toISOString() },
-  { id: "3", signal_type: "raw_user_data", transfer_decision: "denied", transformation_type: null, reason_summary: "Hard boundary blocks all transfers.", source_entity: "tenant_alpha", target_entity: "tenant_beta", created_at: new Date().toISOString() },
-  { id: "4", signal_type: "tenant_config", transfer_decision: "escalated", transformation_type: null, reason_summary: "Transfer requires human review.", source_entity: "calibration_layer", target_entity: "strategy_evolution", created_at: new Date().toISOString() },
-];
-
-const MOCK_VIOLATIONS = [
-  { id: "1", violation_type: "hard_boundary_bypass", severity: "critical", event_summary: "Attempt to bypass hard boundary between tenant_alpha and tenant_beta.", created_at: new Date().toISOString(), resolved_at: null },
-  { id: "2", violation_type: "aggregate_boundary_raw_transfer", severity: "high", event_summary: "High-sensitivity signal transferred raw through aggregate-only boundary.", created_at: new Date().toISOString(), resolved_at: null },
-];
+type FederatedBoundaryRow = Database["public"]["Tables"]["federated_boundaries"]["Row"];
+type FederatedTransferRow = Database["public"]["Tables"]["federated_transfer_events"]["Row"];
+type BoundaryViolationRow = Database["public"]["Tables"]["boundary_violation_events"]["Row"];
 
 function boundaryTypeBadge(type: string) {
   const variants: Record<string, { variant: "default" | "secondary" | "destructive" | "outline"; icon: typeof Shield }> = {
@@ -39,7 +24,7 @@ function boundaryTypeBadge(type: string) {
     advisory: { variant: "secondary", icon: Eye },
     aggregate_only: { variant: "outline", icon: ArrowRightLeft },
   };
-  const v = variants[type] || variants.controlled;
+  const v = variants[type] ?? variants.controlled;
   const Icon = v.icon;
   return <Badge variant={v.variant} className="gap-1"><Icon className="h-3 w-3" />{type.replace("_", " ")}</Badge>;
 }
@@ -60,49 +45,64 @@ function severityBadge(severity: string) {
 
 export default function FederatedBoundaries() {
   const { currentOrg } = useOrg();
-  const [selectedBoundary, setSelectedBoundary] = useState<any>(null);
+  const [selectedBoundary, setSelectedBoundary] = useState<FederatedBoundaryRow | null>(null);
   const orgId = currentOrg?.id;
 
-  const { data: boundariesData } = useQuery({
+  const { data: boundariesData, isLoading: loadingBoundaries } = useQuery<FederatedBoundaryRow[]>({
     queryKey: ["federated-boundaries", orgId],
     queryFn: async () => {
       if (!orgId) return [];
-      const { data } = await supabase.from("federated_boundaries").select("*").eq("organization_id", orgId);
-      return data || [];
+      const { data, error } = await supabase
+        .from("federated_boundaries")
+        .select("*")
+        .eq("organization_id", orgId);
+      if (error) throw error;
+      return data ?? [];
     },
-    enabled: !!orgId,
+    enabled: Boolean(orgId),
   });
 
-  const { data: transfersData } = useQuery({
+  const { data: transfersData, isLoading: loadingTransfers } = useQuery<FederatedTransferRow[]>({
     queryKey: ["federated-transfers", orgId],
     queryFn: async () => {
       if (!orgId) return [];
-      const { data } = await supabase.from("federated_transfer_events").select("*").eq("organization_id", orgId).order("created_at", { ascending: false }).limit(50);
-      return data || [];
+      const { data, error } = await supabase
+        .from("federated_transfer_events")
+        .select("*")
+        .eq("organization_id", orgId)
+        .order("created_at", { ascending: false })
+        .limit(50);
+      if (error) throw error;
+      return data ?? [];
     },
-    enabled: !!orgId,
+    enabled: Boolean(orgId),
   });
 
-  const { data: violationsData } = useQuery({
+  const { data: violationsData, isLoading: loadingViolations } = useQuery<BoundaryViolationRow[]>({
     queryKey: ["boundary-violations", orgId],
     queryFn: async () => {
       if (!orgId) return [];
-      const { data } = await supabase.from("boundary_violation_events").select("*").eq("organization_id", orgId).order("created_at", { ascending: false });
-      return data || [];
+      const { data, error } = await supabase
+        .from("boundary_violation_events")
+        .select("*")
+        .eq("organization_id", orgId)
+        .order("created_at", { ascending: false });
+      if (error) throw error;
+      return data ?? [];
     },
-    enabled: !!orgId,
+    enabled: Boolean(orgId),
   });
 
-  const boundaries = boundariesData?.length ? boundariesData : MOCK_BOUNDARIES;
-  const transfers = transfersData?.length ? transfersData : MOCK_TRANSFERS;
-  const violations = violationsData?.length ? violationsData : MOCK_VIOLATIONS;
+  const boundaries = boundariesData ?? [];
+  const transfers = transfersData ?? [];
+  const violations = violationsData ?? [];
 
   const stats = {
     total: boundaries.length,
-    hard: boundaries.filter((b: any) => b.boundary_type === "hard").length,
-    allowed: transfers.filter((t: any) => t.transfer_decision === "allowed").length,
-    denied: transfers.filter((t: any) => t.transfer_decision === "denied").length,
-    transformed: transfers.filter((t: any) => t.transfer_decision === "transformed").length,
+    hard: boundaries.filter((b) => b.boundary_type === "hard").length,
+    allowed: transfers.filter((t) => t.transfer_decision === "allowed").length,
+    denied: transfers.filter((t) => t.transfer_decision === "denied").length,
+    transformed: transfers.filter((t) => t.transfer_decision === "transformed").length,
     violations: violations.length,
   };
 
@@ -163,34 +163,46 @@ export default function FederatedBoundaries() {
                 <CardDescription>Source → Target boundaries with type and governance posture</CardDescription>
               </CardHeader>
               <CardContent>
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>Code</TableHead>
-                      <TableHead>Source</TableHead>
-                      <TableHead>Target</TableHead>
-                      <TableHead>Type</TableHead>
-                      <TableHead>Status</TableHead>
-                      <TableHead></TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {boundaries.map((b: any) => (
-                      <TableRow key={b.id}>
-                        <TableCell className="font-mono text-xs">{b.boundary_code}</TableCell>
-                        <TableCell className="text-xs">{b.source_scope}</TableCell>
-                        <TableCell className="text-xs">{b.target_scope}</TableCell>
-                        <TableCell>{boundaryTypeBadge(b.boundary_type)}</TableCell>
-                        <TableCell><Badge variant={b.boundary_status === "active" ? "default" : "secondary"}>{b.boundary_status}</Badge></TableCell>
-                        <TableCell>
-                          <Button variant="ghost" size="sm" onClick={() => setSelectedBoundary(b)}>
-                            <Eye className="h-4 w-4" />
-                          </Button>
-                        </TableCell>
+                {loadingBoundaries ? (
+                  <p className="text-sm text-muted-foreground py-8 text-center">Loading boundaries...</p>
+                ) : boundaries.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center py-10 text-center">
+                    <Shield className="h-7 w-7 text-muted-foreground/40 mb-2" />
+                    <p className="text-sm font-medium">No federated boundaries configured</p>
+                    <p className="text-xs text-muted-foreground mt-1">
+                      Boundaries created for this organization will appear here.
+                    </p>
+                  </div>
+                ) : (
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>Code</TableHead>
+                        <TableHead>Source</TableHead>
+                        <TableHead>Target</TableHead>
+                        <TableHead>Type</TableHead>
+                        <TableHead>Status</TableHead>
+                        <TableHead></TableHead>
                       </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
+                    </TableHeader>
+                    <TableBody>
+                      {boundaries.map((b) => (
+                        <TableRow key={b.id}>
+                          <TableCell className="font-mono text-xs">{b.boundary_code}</TableCell>
+                          <TableCell className="text-xs">{b.source_scope}</TableCell>
+                          <TableCell className="text-xs">{b.target_scope}</TableCell>
+                          <TableCell>{boundaryTypeBadge(b.boundary_type)}</TableCell>
+                          <TableCell><Badge variant={b.boundary_status === "active" ? "default" : "secondary"}>{b.boundary_status}</Badge></TableCell>
+                          <TableCell>
+                            <Button variant="ghost" size="sm" onClick={() => setSelectedBoundary(b)}>
+                              <Eye className="h-4 w-4" />
+                            </Button>
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                )}
               </CardContent>
             </Card>
           </TabsContent>
@@ -203,28 +215,40 @@ export default function FederatedBoundaries() {
                 <CardDescription>Recent signal transfer decisions with justifications</CardDescription>
               </CardHeader>
               <CardContent>
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>Signal</TableHead>
-                      <TableHead>From → To</TableHead>
-                      <TableHead>Decision</TableHead>
-                      <TableHead>Transformation</TableHead>
-                      <TableHead>Reason</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {transfers.map((t: any) => (
-                      <TableRow key={t.id}>
-                        <TableCell className="font-mono text-xs">{t.signal_type}</TableCell>
-                        <TableCell className="text-xs">{t.source_entity} → {t.target_entity}</TableCell>
-                        <TableCell>{decisionBadge(t.transfer_decision)}</TableCell>
-                        <TableCell className="text-xs text-muted-foreground">{t.transformation_type || "—"}</TableCell>
-                        <TableCell className="text-xs max-w-[300px] truncate">{t.reason_summary}</TableCell>
+                {loadingTransfers ? (
+                  <p className="text-sm text-muted-foreground py-8 text-center">Loading transfer decisions...</p>
+                ) : transfers.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center py-10 text-center">
+                    <ArrowRightLeft className="h-7 w-7 text-muted-foreground/40 mb-2" />
+                    <p className="text-sm font-medium">No transfer decisions recorded</p>
+                    <p className="text-xs text-muted-foreground mt-1">
+                      Cross-boundary signal transfer evaluations will be logged here.
+                    </p>
+                  </div>
+                ) : (
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>Signal</TableHead>
+                        <TableHead>From → To</TableHead>
+                        <TableHead>Decision</TableHead>
+                        <TableHead>Transformation</TableHead>
+                        <TableHead>Reason</TableHead>
                       </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
+                    </TableHeader>
+                    <TableBody>
+                      {transfers.map((t) => (
+                        <TableRow key={t.id}>
+                          <TableCell className="font-mono text-xs">{t.signal_type}</TableCell>
+                          <TableCell className="text-xs">{t.source_entity} → {t.target_entity}</TableCell>
+                          <TableCell>{decisionBadge(t.transfer_decision)}</TableCell>
+                          <TableCell className="text-xs text-muted-foreground">{t.transformation_type || "—"}</TableCell>
+                          <TableCell className="text-xs max-w-[300px] truncate">{t.reason_summary}</TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                )}
               </CardContent>
             </Card>
           </TabsContent>
@@ -237,38 +261,50 @@ export default function FederatedBoundaries() {
                 <CardDescription>Detected attempts to cross boundaries improperly</CardDescription>
               </CardHeader>
               <CardContent>
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>Type</TableHead>
-                      <TableHead>Severity</TableHead>
-                      <TableHead>Summary</TableHead>
-                      <TableHead>Status</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {violations.map((v: any) => (
-                      <TableRow key={v.id}>
-                        <TableCell className="font-mono text-xs">{v.violation_type}</TableCell>
-                        <TableCell>{severityBadge(v.severity)}</TableCell>
-                        <TableCell className="text-xs max-w-[400px]">{v.event_summary}</TableCell>
-                        <TableCell>
-                          {v.resolved_at
-                            ? <Badge variant="secondary">Resolved</Badge>
-                            : <Badge variant="destructive">Open</Badge>
-                          }
-                        </TableCell>
+                {loadingViolations ? (
+                  <p className="text-sm text-muted-foreground py-8 text-center">Loading violations...</p>
+                ) : violations.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center py-10 text-center">
+                    <CheckCircle2 className="h-7 w-7 text-emerald-500/50 mb-2" />
+                    <p className="text-sm font-medium">No boundary violations detected</p>
+                    <p className="text-xs text-muted-foreground mt-1">
+                      This organization has zero recorded boundary violation events.
+                    </p>
+                  </div>
+                ) : (
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>Type</TableHead>
+                        <TableHead>Severity</TableHead>
+                        <TableHead>Summary</TableHead>
+                        <TableHead>Status</TableHead>
                       </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
+                    </TableHeader>
+                    <TableBody>
+                      {violations.map((v) => (
+                        <TableRow key={v.id}>
+                          <TableCell className="font-mono text-xs">{v.violation_type}</TableCell>
+                          <TableCell>{severityBadge(v.severity)}</TableCell>
+                          <TableCell className="text-xs max-w-[400px]">{v.event_summary}</TableCell>
+                          <TableCell>
+                            {v.resolved_at
+                              ? <Badge variant="secondary">Resolved</Badge>
+                              : <Badge variant="destructive">Open</Badge>
+                            }
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                )}
               </CardContent>
             </Card>
           </TabsContent>
         </Tabs>
 
         {/* Detail Sheet */}
-        <Sheet open={!!selectedBoundary} onOpenChange={() => setSelectedBoundary(null)}>
+        <Sheet open={Boolean(selectedBoundary)} onOpenChange={(open) => { if (!open) setSelectedBoundary(null); }}>
           <SheetContent className="sm:max-w-lg overflow-y-auto">
             {selectedBoundary && (
               <>
@@ -277,7 +313,7 @@ export default function FederatedBoundaries() {
                     <Shield className="h-5 w-5" />
                     {selectedBoundary.boundary_code}
                   </SheetTitle>
-                  <SheetDescription>{selectedBoundary.description}</SheetDescription>
+                  <SheetDescription>{selectedBoundary.description || "No description provided."}</SheetDescription>
                 </SheetHeader>
                 <div className="mt-6 space-y-4">
                   <div className="grid grid-cols-2 gap-4">

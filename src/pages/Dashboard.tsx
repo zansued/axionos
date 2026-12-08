@@ -6,7 +6,7 @@ import { AppLayout } from "@/components/AppLayout";
 import { OperationalDashboard } from "@/components/dashboard/OperationalDashboard";
 import { ArrowRight, Settings, Zap, Bot, BarChart3 } from "lucide-react";
 import { motion } from "framer-motion";
-import axionLogo from "@/assets/axion-logo.svg";
+import axionLogo from "@/assets/axion-logo.png";
 import { GlowingEffect } from "@/components/ui/GlowingEffect";
 import NeuralBackground from "@/components/ui/NeuralBackground";
 

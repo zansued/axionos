@@ -13,18 +13,31 @@ const localeLabels: Record<Locale, string> = {
   "en-US": "🇺🇸 English",
 };
 
-export function LanguageToggle({ collapsed }: { collapsed?: boolean }) {
+export function LanguageToggle({ collapsed, compact }: { collapsed?: boolean; compact?: boolean }) {
   const { locale, setLocale } = useI18n();
 
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button variant="ghost" size="sm" className="w-full justify-start text-muted-foreground">
-          <Languages className="mr-2 h-4 w-4 shrink-0" />
-          {!collapsed && (locale === "pt-BR" ? "🇧🇷 PT" : "🇺🇸 EN")}
-        </Button>
+        {compact ? (
+          <Button
+            variant="ghost"
+            size="sm"
+            aria-label={locale === "pt-BR" ? "Alternar idioma" : "Switch language"}
+            title={locale === "pt-BR" ? "Idioma: Português" : "Language: English"}
+            className="h-8 px-2 gap-1 text-[11px] font-medium text-muted-foreground hover:text-foreground"
+          >
+            <Languages className="h-3.5 w-3.5 shrink-0" />
+            <span>{locale === "pt-BR" ? "PT" : "EN"}</span>
+          </Button>
+        ) : (
+          <Button variant="ghost" size="sm" className="w-full justify-start text-muted-foreground">
+            <Languages className="mr-2 h-4 w-4 shrink-0" />
+            {!collapsed && (locale === "pt-BR" ? "🇧🇷 PT" : "🇺🇸 EN")}
+          </Button>
+        )}
       </DropdownMenuTrigger>
-      <DropdownMenuContent side="right" align="end">
+      <DropdownMenuContent side={compact ? "bottom" : "right"} align="end">
         {(Object.keys(localeLabels) as Locale[]).map((l) => (
           <DropdownMenuItem
             key={l}

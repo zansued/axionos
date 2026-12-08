@@ -16,8 +16,6 @@ export const Stories = lazy(() => import("@/pages/Stories"));
 export const Kanban = lazy(() => import("@/pages/Kanban"));
 export const CodeExplorer = lazy(() => import("@/pages/CodeExplorer"));
 export const Artifacts = lazy(() => import("@/pages/Artifacts"));
-export const Projects = lazy(() => import("@/pages/Projects"));
-export const ProjectDetail = lazy(() => import("@/pages/ProjectDetail"));
 export const Agents = lazy(() => import("@/pages/Agents"));
 export const Squads = lazy(() => import("@/pages/Squads"));
 export const Journey = lazy(() => import("@/pages/Journey"));
@@ -26,14 +24,12 @@ export const Workspace = lazy(() => import("@/pages/Workspace"));
 
 // ─── Builder: Pipelines & Runtime ──────────────────────────────────────────
 export const Delivery = lazy(() => import("@/pages/Delivery"));
-export const Pipelines = lazy(() => import("@/pages/Pipelines"));
 export const Runtime = lazy(() => import("@/pages/Runtime"));
 
 // ─── Builder: Settings ─────────────────────────────────────────────────────
 export const OrgSettings = lazy(() => import("@/pages/OrgSettings"));
 export const Billing = lazy(() => import("@/pages/Billing"));
 export const Connections = lazy(() => import("@/pages/Connections"));
-export const SettingsPage = lazy(() => import("@/pages/Settings"));
 
 // ─── Builder: Observability ────────────────────────────────────────────────
 export const SystemHealthDashboard = lazy(() => import("@/pages/SystemHealthDashboard"));
@@ -155,9 +151,6 @@ export const ArchitectureHypotheses = lazy(() => import("@/pages/ArchitectureHyp
 export const ResearchSandbox = lazy(() => import("@/pages/ResearchSandbox"));
 export const ResearchPatterns = lazy(() => import("@/pages/ResearchPatterns"));
 export const ArchitecturePromotion = lazy(() => import("@/pages/ArchitecturePromotion"));
-
-// ─── Builder: Modes ────────────────────────────────────────────────────────
-export const Modes = lazy(() => import("@/pages/Modes"));
 
 // ─── Blueprint placeholder pages (lazy) ────────────────────────────────────
 const blueprintModule = () => import("@/pages/blueprint");

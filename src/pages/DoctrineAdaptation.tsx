@@ -101,6 +101,7 @@ export default function DoctrineAdaptation() {
   }, [orgId]);
 
   async function loadData() {
+    if (!orgId) return;
     setLoading(true);
     try {
       const [statsRes, evalsRes, driftsRes] = await Promise.all([

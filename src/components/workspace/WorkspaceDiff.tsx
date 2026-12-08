@@ -202,8 +202,8 @@ function ImpactBadge({ level }: { level: "low" | "medium" | "high" | "critical" 
 
 function extractFilesFromOutput(text: string): string[] {
   const patterns = [
-    /(?:src|lib|app|pages|components|utils|hooks|services)\/[\w\-\/]+\.\w+/g,
-    /[\w\-]+\.(tsx?|jsx?|css|json|yaml|toml|sql|py|go|rs)/g,
+    /(?:src|lib|app|pages|components|utils|hooks|services)\/[\w/-]+\.\w+/g,
+    /[\w-]+\.(tsx?|jsx?|css|json|yaml|toml|sql|py|go|rs)/g,
   ];
   const files = new Set<string>();
   for (const p of patterns) {

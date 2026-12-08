@@ -10,7 +10,7 @@ import { Separator } from "@/components/ui/separator";
 import {
   Route, Zap, Shield, Crown, AlertTriangle, ArrowRight,
   DollarSign, Server, Brain, Code, FileText, Users,
-  CheckCircle2, XCircle, Clock,
+  CheckCircle2, XCircle, Clock, Info,
 } from "lucide-react";
 
 // ── Canonical Matrix Data (mirrors ai-routing-matrix.ts) ──
@@ -85,6 +85,14 @@ export default function AIRoutingPolicy() {
           <p className="text-muted-foreground mt-1">
             Canonical routing matrix governing all AI provider/model decisions in AxionOS.
           </p>
+        </div>
+
+        <div className="flex items-center gap-2.5 rounded-lg border border-primary/20 bg-primary/5 px-3.5 py-2.5 text-xs text-muted-foreground">
+          <Info className="h-4 w-4 shrink-0 text-primary" />
+          <span>
+            Referência estática da política de roteamento (espelha{" "}
+            <code className="font-mono text-[11px] text-foreground">ai-routing-matrix.ts</code>).
+          </span>
         </div>
 
         {/* Tier Overview Cards */}

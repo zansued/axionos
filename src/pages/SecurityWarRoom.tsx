@@ -556,6 +556,11 @@ export default function SecurityWarRoom() {
               </div>
             </motion.div>
 
+            <div className="flex items-center gap-2.5 rounded-lg border border-warning/30 bg-warning/10 px-3.5 py-2.5 text-xs text-warning">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              <span>Dados de demonstração — módulo em desenvolvimento (sem telemetria ao vivo conectada).</span>
+            </div>
+
             {/* ═══ KPIs ═══ */}
             <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
               <KpiCard value={MOCK_KPIS.activeSurfaces} label="Superfícies de Ameaça Ativas" icon={Target} />

@@ -15,7 +15,7 @@ import {
   Sparkles, Shield, Settings, HeartPulse, LineChart, Search,
   Brain, Fingerprint, Scale, Users, Activity, Cpu, Database,
   ShieldAlert, ShieldCheck, Crosshair, BarChart3, Swords,
-  BookOpen, Lock, Truck, Boxes, Code2,
+  BookOpen, Lock, Truck, Boxes, Code2, CreditCard, ScrollText,
 } from "lucide-react";
 import type { TranslationKey } from "@/contexts/I18nContext";
 
@@ -469,7 +469,7 @@ export const OWNER_ROUTES: RouteEntry[] = [
     mode: "owner",
     group: "Security Command",
     order: 23,
-    sidebar: true,
+    sidebar: false,
     pageKey: "security-war-room",
   },
   {
@@ -598,11 +598,35 @@ export const OWNER_ROUTES: RouteEntry[] = [
     mode: "owner",
     group: "Agent Architecture",
     order: 41,
-    sidebar: true,
+    sidebar: false,
     pageKey: "governance-application-tracking",
   },
 
-  // ── Settings (always last, no domain group) ──
+  // ── Settings & Workspace Admin (always last, no domain group) ──
+  {
+    path: "/owner/billing",
+    title: "Billing & Usage",
+    description: "Plans, usage limits & credits",
+    titleKey: "route.billing",
+    descriptionKey: "routeDesc.billing",
+    icon: CreditCard,
+    mode: "owner",
+    group: "Settings",
+    order: 97,
+    sidebar: true,
+  },
+  {
+    path: "/owner/audit",
+    title: "Audit Logs",
+    description: "Organization audit trail & events",
+    titleKey: "route.audit",
+    descriptionKey: "routeDesc.audit",
+    icon: ScrollText,
+    mode: "owner",
+    group: "Settings",
+    order: 98,
+    sidebar: true,
+  },
   {
     path: "/owner/settings",
     title: "Settings",

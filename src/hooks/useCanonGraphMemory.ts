@@ -180,7 +180,7 @@ export function useCanonGraphMemory() {
       p_organization_id: orgId,
       p_node_id: nodeId,
       p_depth: depth,
-      p_relation_types: relationTypes ?? null,
+      p_relation_types: relationTypes ?? undefined,
       p_min_strength: minStrength,
     });
     if (error) throw error;

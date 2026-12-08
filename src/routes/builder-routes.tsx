@@ -1,8 +1,8 @@
 import { Route } from "react-router-dom";
 import { ProtectedRoute } from "./guards";
 import {
-  Initiatives, Stories, Kanban, CodeExplorer, Artifacts, Projects, ProjectDetail,
-  Agents, Squads, Journey, Onboarding, Workspace, Delivery, Pipelines, Runtime, QualityDashboard,
+  Initiatives, Stories, Kanban, CodeExplorer, Artifacts,
+  Agents, Squads, Journey, Onboarding, Workspace, Delivery, Runtime, QualityDashboard,
   OrgSettings, SystemHealthDashboard, Connections,
   AgentDetailPage, AgentPerformancePage, AgentMemoryPage, AgentPoliciesPage,
   PipelineDetailPage, ExecutionHistoryPage, RepairLoopPage, PreflightValidationPage,

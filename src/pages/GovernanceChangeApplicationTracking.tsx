@@ -15,7 +15,7 @@ import { ApplicationHistoryPanel } from "@/components/governance-application/App
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Button } from "@/components/ui/button";
-import { Crosshair, X } from "lucide-react";
+import { AlertTriangle, Crosshair, X } from "lucide-react";
 
 export default function GovernanceChangeApplicationTracking() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -77,6 +77,11 @@ export default function GovernanceChangeApplicationTracking() {
               </SelectContent>
             </Select>
           </div>
+        </div>
+
+        <div className="flex items-center gap-2.5 rounded-lg border border-warning/30 bg-warning/10 px-3.5 py-2.5 text-xs text-warning">
+          <AlertTriangle className="h-4 w-4 shrink-0" />
+          <span>Dados de demonstração — módulo em desenvolvimento (sem telemetria ao vivo conectada).</span>
         </div>
 
         {/* Overview */}

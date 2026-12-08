@@ -89,6 +89,7 @@ export default function InstitutionalConflicts() {
   }, [orgId]);
 
   async function loadData() {
+    if (!orgId) return;
     setLoading(true);
     try {
       const [statsRes, conflictsRes] = await Promise.all([

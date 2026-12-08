@@ -329,6 +329,9 @@ export function useGovernanceDecisionAction() {
         knowledge_renewal: "renewal_governance_bridge",
       }[params.source];
 
+      const orgId = currentOrg?.id;
+      if (!orgId) throw new Error("No active organization selected");
+
       if (params.source === "knowledge_renewal") {
         const { error } = await supabase
           .from(tableName as any)
@@ -340,14 +343,14 @@ export function useGovernanceDecisionAction() {
             updated_at: new Date().toISOString(),
           } as any)
           .eq("id", params.proposalId)
-          .eq("organization_id", currentOrg?.id!);
+          .eq("organization_id", orgId);
         if (error) throw error;
       } else {
         const { error } = await supabase
           .from(tableName as any)
           .update({ review_status: statusMap[params.action], updated_at: new Date().toISOString() } as any)
           .eq("id", params.proposalId)
-          .eq("organization_id", currentOrg?.id!);
+          .eq("organization_id", orgId);
         if (error) throw error;
       }
 

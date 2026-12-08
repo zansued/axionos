@@ -13,6 +13,7 @@ import { getRouteEntry, getBreadcrumbs } from "@/lib/routes";
 import { useWorkspace } from "@/contexts/WorkspaceContext";
 import { usePipeline } from "@/contexts/PipelineContext";
 import { useI18n } from "@/contexts/I18nContext";
+import { LanguageToggle } from "@/components/LanguageToggle";
 
 interface TopbarProps {
   compact?: boolean;
@@ -75,6 +76,7 @@ export function Topbar({ compact = false }: TopbarProps) {
       </div>
 
       <div className="flex items-center gap-0.5">
+        <LanguageToggle compact />
         <Button
           variant="ghost"
           size="icon"

@@ -10,7 +10,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useToast } from "@/hooks/use-toast";
 import { motion } from "framer-motion";
-import axionLogo from "@/assets/axion-logo.svg";
+import axionLogo from "@/assets/axion-logo.png";
 import { Sparkles } from "lucide-react";
 
 export default function Auth() {
