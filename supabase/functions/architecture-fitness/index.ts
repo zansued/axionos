@@ -1,4 +1,4 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -8,11 +8,17 @@ const corsHeaders = {
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
+  const auth = await authenticateWithRateLimit(req, "architecture-fitness");
+  if (auth instanceof Response) return auth;
+
   try {
-    const sc = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
+    const sc = auth.serviceClient;
     const body = await req.json();
     const { action, organization_id, ...params } = body;
     if (!organization_id) throw new Error("organization_id required");
+
+    const denied = await requireOrgMembership(sc, auth.user.id, organization_id, { req });
+    if (denied) return denied;
 
     const json = (d: unknown) => new Response(JSON.stringify(d), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
 
@@ -66,7 +72,7 @@ Deno.serve(async (req) => {
     if (action === "review_recommendation") {
       const { recommendation_id, status } = params;
       if (!recommendation_id || !status) throw new Error("recommendation_id and status required");
-      const { error } = await sc.from("architecture_fitness_recommendations").update({ status }).eq("id", recommendation_id);
+      const { error } = await sc.from("architecture_fitness_recommendations").update({ status }).eq("id", recommendation_id).eq("organization_id", organization_id);
       if (error) throw error;
       return json({ success: true });
     }
@@ -83,9 +89,9 @@ Deno.serve(async (req) => {
     if (action === "explain") {
       const { dimension_id } = params;
       if (!dimension_id) throw new Error("dimension_id required");
-      const { data: dim } = await sc.from("architecture_fitness_dimensions").select("*").eq("id", dimension_id).single();
+      const { data: dim } = await sc.from("architecture_fitness_dimensions").select("*").eq("id", dimension_id).eq("organization_id", organization_id).single();
       if (!dim) throw new Error("Dimension not found");
-      const { data: evals } = await sc.from("architecture_fitness_evaluations").select("*").eq("dimension_id", dimension_id).order("created_at", { ascending: false }).limit(10);
+      const { data: evals } = await sc.from("architecture_fitness_evaluations").select("*").eq("dimension_id", dimension_id).eq("organization_id", organization_id).order("created_at", { ascending: false }).limit(10);
       return json({
         dimension: dim,
         recent_evaluations: evals || [],

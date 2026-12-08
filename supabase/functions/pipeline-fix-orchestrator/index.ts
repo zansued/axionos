@@ -1,5 +1,6 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
 import { handleCors, jsonResponse, errorResponse, notFoundOrForbiddenResponse } from "../_shared/cors.ts";
+import { requireWebhookOrServiceRole } from "../_shared/auth.ts";
+import { isValidUuid } from "../_shared/url-safety.ts";
 import { callAI } from "../_shared/ai-client.ts";
 import { pipelineLog, createJob, completeJob, failJob } from "../_shared/pipeline-helpers.ts";
 import { getNodeByPath, getNodeDependencies, getNodeDependents, generateBrainContext, recordError, upsertPreventionRule } from "../_shared/brain-helpers.ts";
@@ -27,29 +28,15 @@ Deno.serve(async (req) => {
   if (cors) return cors;
 
   try {
-    const authHeader = req.headers.get("Authorization");
-    const webhookSecret = Deno.env.get("SYNKRAIOS_WEBHOOK_SECRET");
-    const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
-
-    // Accept webhook secret or service role
-    if (webhookSecret && authHeader === `Bearer ${webhookSecret}`) {
-      // OK
-    } else if (authHeader?.startsWith("Bearer ") && serviceRoleKey) {
-      // OK
-    } else {
-      return errorResponse("Unauthorized", 401);
-    }
-
-    const serviceClient = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      serviceRoleKey!
-    );
+    const auth = requireWebhookOrServiceRole(req);
+    if (auth instanceof Response) return auth;
+    const { serviceClient } = auth;
 
     const body = await req.json();
     const { initiative_id, organization_id: payloadOrgId, ci_run_id, github_token, owner, repo, base_branch } = body;
 
-    if (!initiative_id) {
-      return errorResponse("initiative_id is required", 400);
+    if (!isValidUuid(initiative_id)) {
+      return errorResponse("Valid initiative_id is required", 400, req);
     }
 
     // Sprint 198: Derive org from initiative record, not payload
@@ -59,13 +46,13 @@ Deno.serve(async (req) => {
       .eq("id", initiative_id)
       .maybeSingle();
     if (!initiativeRecord) {
-      return notFoundOrForbiddenResponse("Initiative");
+      return notFoundOrForbiddenResponse("Initiative", req);
     }
 
     const organization_id = initiativeRecord.organization_id;
     // If payload provided org, validate it matches
     if (payloadOrgId && payloadOrgId !== organization_id) {
-      return notFoundOrForbiddenResponse("Initiative");
+      return notFoundOrForbiddenResponse("Initiative", req);
     }
 
     const ctx: PipelineContext = {
@@ -290,7 +277,7 @@ ${brainContext.slice(0, 2000)}`,
 
     if (fixedFiles.length === 0) {
       if (jobId) await failJob(ctx, jobId, "No files could be fixed");
-      return jsonResponse({ success: false, message: "Fix Swarm could not fix any files", failed: failedFixes });
+      return jsonResponse({ success: false, message: "Fix Swarm could not fix any files", failed: failedFixes }, 200, req);
     }
 
     await pipelineLog(ctx, "fix_swarm_complete",
@@ -497,10 +484,10 @@ Return ONLY JSON:
       total_errors: ciErrors.length,
       total_tokens: totalTokens,
       job_id: jobId,
-    });
+    }, 200, req);
 
   } catch (e) {
     console.error("Fix orchestrator error:", e);
-    return errorResponse(e instanceof Error ? e.message : "Unknown error", 500);
+    return errorResponse(e instanceof Error ? e.message : "Unknown error", 500, req);
   }
 });

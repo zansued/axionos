@@ -39,9 +39,12 @@ const OPERATOR_OBS_TABS = new Set([
 ]);
 
 export function useRoleBasedExperience() {
-  const { userRole } = useOrg();
+  const { userRole, platformRole, loading: orgLoading } = useOrg();
 
-  const canonicalRole = useMemo(() => deriveCanonicalRole(userRole), [userRole]);
+  const canonicalRole = useMemo(
+    () => deriveCanonicalRole(userRole, platformRole),
+    [userRole, platformRole]
+  );
   const roleSurface   = useMemo(() => canonicalToLegacySurface(canonicalRole), [canonicalRole]);
   const navGroups     = useMemo((): NavGroups => getNavGroups(canonicalRole), [canonicalRole]);
 
@@ -69,6 +72,8 @@ export function useRoleBasedExperience() {
   return {
     // New canonical API
     canonicalRole,
+    platformRole,
+    orgLoading,
     navGroups,
     canAccessRoute,
     // Backward-compat legacy API

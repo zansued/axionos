@@ -1,4 +1,4 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 import { computeCompoundingScore } from "../_shared/compounding-advantage/compounding-score-engine.ts";
 import { detectMoat } from "../_shared/compounding-advantage/moat-domain-detector.ts";
 import { packageDoctrineAsset } from "../_shared/compounding-advantage/doctrine-asset-packager.ts";
@@ -15,10 +15,16 @@ const corsHeaders = {
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
+  const auth = await authenticateWithRateLimit(req, "compounding-advantage-engine");
+  if (auth instanceof Response) return auth;
+
   try {
-    const supabase = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
+    const supabase = auth.serviceClient;
     const { action, organizationId, ...params } = await req.json();
     if (!organizationId) throw new Error("organizationId required");
+
+    const denied = await requireOrgMembership(supabase, auth.user.id, organizationId, { req });
+    if (denied) return denied;
 
     let result: unknown;
 
@@ -138,7 +144,7 @@ Deno.serve(async (req) => {
         });
 
         if (params.decision === "confirmed" && params.moat_domain_id) {
-          await supabase.from("capability_moat_domains").update({ moat_status: "confirmed", updated_at: new Date().toISOString() }).eq("id", params.moat_domain_id);
+          await supabase.from("capability_moat_domains").update({ moat_status: "confirmed", updated_at: new Date().toISOString() }).eq("id", params.moat_domain_id).eq("organization_id", organizationId);
         }
 
         result = { reviewed: true };

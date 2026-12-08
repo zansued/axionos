@@ -1,4 +1,4 @@
-import { createClient } from 'npm:@supabase/supabase-js@2';
+import { authenticateWithRateLimit, requireOrgMembership } from '../_shared/auth.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -8,23 +8,27 @@ const corsHeaders = {
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response(null, { headers: corsHeaders });
 
-  const supabaseUrl = Deno.env.get('SUPABASE_URL');
-  const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
-  if (!supabaseUrl || !serviceRoleKey) return json({ error: 'Server configuration error' }, 500);
-
-  const supabase = createClient(supabaseUrl, serviceRoleKey);
+  const auth = await authenticateWithRateLimit(req, 'product-intelligence-operations-engine');
+  if (auth instanceof Response) return auth;
+  const supabase = auth.serviceClient;
 
   try {
-    const { action, params } = await req.json();
+    const body = await req.json();
+    const { action, params } = body;
+    const orgId = params?.organization_id ?? body.organization_id;
+    const denied = await requireOrgMembership(supabase, auth.user.id, orgId, { req });
+    if (denied) return denied;
+    const scopedParams = { ...(params || {}), organization_id: orgId };
+
     switch (action) {
-      case 'overview': return await handleOverview(supabase, params);
-      case 'build_benchmarks': return await handleBuildBenchmarks(supabase, params);
-      case 'evaluate_signal_quality': return await handleEvaluateSignalQuality(supabase, params);
-      case 'correlate_architecture': return await handleCorrelateArchitecture(supabase, params);
-      case 'correlate_profiles': return await handleCorrelateProfiles(supabase, params);
-      case 'prioritize_operational_recommendations': return await handlePrioritize(supabase, params);
-      case 'benchmark_outcomes': return await handleBenchmarkOutcomes(supabase, params);
-      case 'explain': return await handleExplain(supabase, params);
+      case 'overview': return await handleOverview(supabase, scopedParams);
+      case 'build_benchmarks': return await handleBuildBenchmarks(supabase, scopedParams);
+      case 'evaluate_signal_quality': return await handleEvaluateSignalQuality(supabase, scopedParams);
+      case 'correlate_architecture': return await handleCorrelateArchitecture(supabase, scopedParams);
+      case 'correlate_profiles': return await handleCorrelateProfiles(supabase, scopedParams);
+      case 'prioritize_operational_recommendations': return await handlePrioritize(supabase, scopedParams);
+      case 'benchmark_outcomes': return await handleBenchmarkOutcomes(supabase, scopedParams);
+      case 'explain': return await handleExplain(supabase, scopedParams);
       default: return json({ error: `Unknown action: ${action}` }, 400);
     }
   } catch (error) {

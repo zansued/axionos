@@ -54,8 +54,8 @@ export async function checkRateLimit(
     .gte("requested_at", oneHourAgo);
 
   if (error) {
-    console.error("Rate limit check error:", error);
-    return { allowed: true, remaining: maxRequests };
+    console.error("Rate limit check error (fail-closed):", error);
+    return { allowed: false, remaining: 0 };
   }
 
   const used = count || 0;
@@ -72,4 +72,61 @@ export async function checkRateLimit(
   });
 
   return { allowed: true, remaining: remaining - 1 };
+}
+
+/**
+ * Convert a hashed client IP into a deterministic synthetic UUID-shaped identifier
+ * so anonymous endpoints (e.g. pre-login frontend error telemetry) can be rate limited
+ * in `ai_rate_limits` without storing raw IP addresses.
+ */
+export async function checkIpRateLimit(
+  req: Request,
+  functionName: string,
+  maxRequestsPerHour = 20
+): Promise<{ allowed: boolean; remaining: number }> {
+  const rawIp =
+    req.headers.get("cf-connecting-ip") ||
+    req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+    req.headers.get("x-real-ip") ||
+    "unknown";
+
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(`ip-rl:${functionName}:${rawIp}`)
+  );
+  const hex = Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  // UUID v4-shaped deterministic identifier derived from SHA-256 of IP
+  const ipUserId = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+
+  const supabase = createClient(
+    Deno.env.get("SUPABASE_URL")!,
+    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!
+  );
+  const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+
+  const { count, error } = await supabase
+    .from("ai_rate_limits")
+    .select("*", { count: "exact", head: true })
+    .eq("user_id", ipUserId)
+    .eq("function_name", functionName)
+    .gte("requested_at", oneHourAgo);
+
+  if (error) {
+    console.error("IP rate limit check error (fail-closed):", error);
+    return { allowed: false, remaining: 0 };
+  }
+
+  const used = count || 0;
+  if (used >= maxRequestsPerHour) {
+    return { allowed: false, remaining: 0 };
+  }
+
+  await supabase.from("ai_rate_limits").insert({
+    user_id: ipUserId,
+    function_name: functionName,
+  });
+
+  return { allowed: true, remaining: Math.max(0, maxRequestsPerHour - used - 1) };
 }

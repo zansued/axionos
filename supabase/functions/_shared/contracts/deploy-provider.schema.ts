@@ -7,6 +7,7 @@
  */
 
 import type { HealthStatus } from "./deploy-contract.schema.ts";
+import { assertSafeExternalUrl } from "../url-safety.ts";
 
 // ══════════════════════════════════════════════════
 //  PROVIDER ADAPTER INTERFACE
@@ -251,8 +252,9 @@ export class VercelAdapter implements IDeployProviderAdapter {
 
   async healthCheck(url: string): Promise<HealthStatus> {
     try {
+      const safeUrl = assertSafeExternalUrl(url).toString();
       await new Promise(r => setTimeout(r, 5000));
-      const res = await fetch(url, { method: "GET", headers: { "User-Agent": "AxionOS-HealthCheck/1.0" } });
+      const res = await fetch(safeUrl, { method: "GET", headers: { "User-Agent": "AxionOS-HealthCheck/1.0" } });
       return res.ok ? "healthy" : "unhealthy";
     } catch { return "unhealthy"; }
   }

@@ -1,4 +1,4 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 import { explainAdoptionPosture } from "../_shared/adoption-intelligence-customer-success/adoption-intelligence-explainer.ts";
 import { getDefaultAdoptionModel, computeMilestoneCompletionScore } from "../_shared/adoption-intelligence-customer-success/adoption-intelligence-model-manager.ts";
 import { computeSuccessSignals } from "../_shared/adoption-intelligence-customer-success/customer-success-signal-engine.ts";
@@ -16,11 +16,15 @@ const corsHeaders = {
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
+  const auth = await authenticateWithRateLimit(req, "adoption-intelligence-customer-success-engine");
+  if (auth instanceof Response) return auth;
+
   try {
     const { action, organization_id, initiative_id } = await req.json();
-    const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-    const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-    const client = createClient(supabaseUrl, serviceKey);
+    const client = auth.serviceClient;
+
+    const denied = await requireOrgMembership(client, auth.user.id, organization_id, { req });
+    if (denied) return denied;
 
     if (action === "overview") {
       // Fetch initiatives for org to compute aggregate adoption posture
@@ -57,7 +61,7 @@ Deno.serve(async (req) => {
     }
 
     if (action === "evaluate_success_signals") {
-      const { data: init } = await client.from("initiatives").select("*").eq("id", initiative_id).single();
+      const { data: init } = await client.from("initiatives").select("*").eq("id", initiative_id).eq("organization_id", organization_id).single();
       if (!init) return new Response(JSON.stringify({ error: "Initiative not found" }), { status: 404, headers: corsHeaders });
 
       const deployed = !!init.deploy_url;
@@ -86,7 +90,7 @@ Deno.serve(async (req) => {
     }
 
     if (action === "explain") {
-      const { data: init } = await client.from("initiatives").select("*").eq("id", initiative_id).single();
+      const { data: init } = await client.from("initiatives").select("*").eq("id", initiative_id).eq("organization_id", organization_id).single();
       if (!init) return new Response(JSON.stringify({ error: "Initiative not found" }), { status: 404, headers: corsHeaders });
 
       const explanation = explainAdoptionPosture(

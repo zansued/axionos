@@ -1,5 +1,5 @@
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
-import { authenticate, AuthContext } from "../_shared/auth.ts";
+import { authenticate, requireOrgMembership, AuthContext } from "../_shared/auth.ts";
 
 /**
  * Engineering Memory Service — Sprint 15
@@ -42,6 +42,12 @@ Deno.serve(async (req) => {
 
     const body = await req.json();
     const { action } = body;
+
+    if (!body?.organization_id) {
+      return errorResponse("organization_id required", 400, req);
+    }
+    const denied = await requireOrgMembership(sc, user.id, body.organization_id, { req });
+    if (denied) return denied;
 
     // ─── CREATE ENTRY ───
     if (action === "create_entry") {

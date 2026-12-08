@@ -1,25 +1,21 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
 import { corsHeaders, handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
+import { authenticate, requireOrgMembership } from "../_shared/auth.ts";
 
 Deno.serve(async (req) => {
   const cors = handleCors(req);
   if (cors) return cors;
 
-  const authHeader = req.headers.get("Authorization");
-  if (!authHeader?.startsWith("Bearer ")) return errorResponse("Unauthorized", 401);
-
-  const supabase = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
-  const userClient = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_ANON_KEY")!, {
-    global: { headers: { Authorization: authHeader } },
-  });
-
-  const { data: { user }, error: userErr } = await userClient.auth.getUser();
-  if (userErr || !user) return errorResponse("Unauthorized", 401);
+  const auth = await authenticate(req);
+  if (auth instanceof Response) return auth;
+  const { user, serviceClient: supabase } = auth;
 
   const body = await req.json();
   const { action, organizationId } = body;
 
-  if (!organizationId) return errorResponse("organizationId required", 400);
+  if (!organizationId) return errorResponse("organizationId required", 400, req);
+
+  const denied = await requireOrgMembership(supabase, user.id, organizationId, { req });
+  if (denied) return denied;
 
   try {
     switch (action) {

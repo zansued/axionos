@@ -5,6 +5,7 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { bootstrapPipeline } from "../_shared/pipeline-bootstrap.ts";
 import { jsonResponse, errorResponse } from "../_shared/cors.ts";
+import { isValidSchemaName, isSamePlatformSupabaseUrl } from "../_shared/url-safety.ts";
 import {
   pipelineLog, updateInitiative, createJob, completeJob, failJob,
 } from "../_shared/pipeline-helpers.ts";
@@ -142,7 +143,9 @@ async function executeSQL(
 // ═══════════════════════════════════════════════
 
 Deno.serve(async (req) => {
-  const result = await bootstrapPipeline(req, "supabase-provisioning-engine");
+  const result = await bootstrapPipeline(req, "supabase-provisioning-engine", {
+    allowedRoles: ["owner", "admin", "editor"],
+  });
   if (result instanceof Response) return result;
   const { initiative, ctx, serviceClient } = result;
 
@@ -164,84 +167,124 @@ Deno.serve(async (req) => {
         "⚠️ No schema found in Project Brain — skipping provisioning. Run Schema Bootstrap first.");
       if (jobId) await completeJob(ctx, jobId, { skipped: true, reason: "no_schema" }, {});
       await updateInitiative(ctx, { stage_status: "db_provisioned" });
-      return jsonResponse({ success: true, skipped: true, message: "No schema found — run Schema Bootstrap first" });
+      return jsonResponse({ success: true, skipped: true, message: "No schema found — run Schema Bootstrap first" }, 200, req);
     }
 
     const schema = infraNode.metadata.schema as string;
-    const projectId = infraNode.metadata.project_id as string || schema.replace("app_", "");
+    if (!isValidSchemaName(schema)) {
+      if (jobId) await failJob(ctx, jobId, "Invalid schema identifier");
+      await updateInitiative(ctx, { stage_status: "schema_bootstrapped" });
+      return errorResponse("Invalid schema name", 400, req);
+    }
+
+    const projectId = schema.replace("app_", "");
     const supabaseUrl = infraNode.metadata.supabase_url as string;
 
     await pipelineLog(ctx, "provisioning_schema", `📐 Target schema: ${schema}`);
 
-    // ── 2. Resolve Supabase connection ──
+    // ── 2. Resolve Supabase connection & platform origin check (C1) ──
+    const platformUrl = Deno.env.get("SUPABASE_URL") || "";
     const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
-    if (!serviceRoleKey || !supabaseUrl) {
-      throw new Error("SUPABASE_SERVICE_ROLE_KEY and supabase_url are required");
+    if (!supabaseUrl) {
+      throw new Error("supabase_url is required");
     }
 
-    // ── 3. Create base tables ──
-    await pipelineLog(ctx, "provisioning_tables", "📊 Creating base tables...");
+    const isSamePlatform = isSamePlatformSupabaseUrl(supabaseUrl, platformUrl);
     const { sql: tableSQL, tables } = generateTableSQL(schema);
-    const tableResult = await executeSQL(supabaseUrl, serviceRoleKey, tableSQL);
-
-    if (!tableResult.ok) {
-      await pipelineLog(ctx, "provisioning_tables_warn",
-        `⚠️ Table creation via API failed (${tableResult.method}): ${tableResult.error?.slice(0, 150)}. Registering SQL for manual execution.`,
-        { sql: tableSQL, error: tableResult.error });
-    } else {
-      await pipelineLog(ctx, "provisioning_tables_ok",
-        `✅ Tables created: ${tables.join(", ")} (via ${tableResult.method})`);
-    }
-
-    // ── 4. Enable RLS + policies ──
-    await pipelineLog(ctx, "provisioning_rls", "🔒 Enabling Row Level Security...");
     const rlsSQL = generateRLSSQL(schema, tables);
-    const rlsResult = await executeSQL(supabaseUrl, serviceRoleKey, rlsSQL);
-
-    if (!rlsResult.ok) {
-      await pipelineLog(ctx, "provisioning_rls_warn",
-        `⚠️ RLS setup via API failed: ${rlsResult.error?.slice(0, 150)}`,
-        { sql: rlsSQL });
-    } else {
-      await pipelineLog(ctx, "provisioning_rls_ok", `✅ RLS enabled on ${tables.length} tables`);
-    }
-
-    // ── 5. Create storage bucket ──
-    await pipelineLog(ctx, "provisioning_storage", "📁 Creating storage bucket...");
     const bucketName = `files_${projectId}`;
-    let bucketCreated = false;
-
-    const targetClient = createClient(supabaseUrl, serviceRoleKey, {
-      auth: { persistSession: false, autoRefreshToken: false },
-    });
-
-    const { error: bucketError } = await targetClient.storage.createBucket(bucketName, {
+    const bucketSpec = {
+      name: bucketName,
       public: false,
       fileSizeLimit: 52428800, // 50MB
-    });
+    };
 
-    if (bucketError) {
-      if (bucketError.message?.includes("already exists")) {
-        bucketCreated = true;
-        await pipelineLog(ctx, "provisioning_bucket_exists", `✅ Bucket "${bucketName}" already exists`);
-      } else {
-        await pipelineLog(ctx, "provisioning_bucket_warn",
-          `⚠️ Bucket creation failed: ${bucketError.message}`,
-          { bucket: bucketName, error: bucketError.message });
-      }
-    } else {
-      bucketCreated = true;
-      await pipelineLog(ctx, "provisioning_bucket_ok", `✅ Storage bucket "${bucketName}" created (private)`);
-    }
-
-    // ── 6. Validate provisioning ──
-    await pipelineLog(ctx, "provisioning_validate", "🔍 Validating provisioning...");
+    let tableResult: { ok: boolean; method: string; error?: string };
+    let rlsResult: { ok: boolean; method: string; error?: string };
+    let bucketCreated = false;
     let tablesValidated = false;
+    let requiresManualSql = false;
 
-    if (tableResult.ok) {
-      const verifySQL = `SELECT table_name FROM information_schema.tables WHERE table_schema = '${schema}'`;
-      const verifyResult = await executeSQL(supabaseUrl, serviceRoleKey, verifySQL);
-      tablesValidated = verifyResult.ok; // If we can query, tables likely exist
+    if (!isSamePlatform) {
+      // NEVER send platform SUPABASE_SERVICE_ROLE_KEY to external tenant Supabase instances
+      requiresManualSql = true;
+      tableResult = { ok: false, method: "pending_manual" };
+      rlsResult = { ok: false, method: "pending_manual" };
+      await pipelineLog(ctx, "provisioning_manual",
+        `⚠️ External Supabase connection detected — registered table SQL, RLS SQL, and storage bucket spec for manual execution.`,
+        {
+          requires_manual_sql: true,
+          reason: "external_supabase_url",
+          table_sql: tableSQL,
+          rls_sql: rlsSQL,
+          bucket_spec: bucketSpec,
+        });
+    } else {
+      if (!serviceRoleKey) {
+        throw new Error("SUPABASE_SERVICE_ROLE_KEY is required");
+      }
+
+      // ── 3. Create base tables ──
+      await pipelineLog(ctx, "provisioning_tables", "📊 Creating base tables...");
+      tableResult = await executeSQL(supabaseUrl, serviceRoleKey, tableSQL);
+
+      if (!tableResult.ok) {
+        requiresManualSql = true;
+        await pipelineLog(ctx, "provisioning_tables_warn",
+          `⚠️ Table creation via API failed (${tableResult.method}): ${tableResult.error?.slice(0, 150)}. Registering SQL for manual execution.`,
+          { sql: tableSQL, error: tableResult.error });
+      } else {
+        await pipelineLog(ctx, "provisioning_tables_ok",
+          `✅ Tables created: ${tables.join(", ")} (via ${tableResult.method})`);
+      }
+
+      // ── 4. Enable RLS + policies ──
+      await pipelineLog(ctx, "provisioning_rls", "🔒 Enabling Row Level Security...");
+      rlsResult = await executeSQL(supabaseUrl, serviceRoleKey, rlsSQL);
+
+      if (!rlsResult.ok) {
+        requiresManualSql = true;
+        await pipelineLog(ctx, "provisioning_rls_warn",
+          `⚠️ RLS setup via API failed: ${rlsResult.error?.slice(0, 150)}`,
+          { sql: rlsSQL });
+      } else {
+        await pipelineLog(ctx, "provisioning_rls_ok", `✅ RLS enabled on ${tables.length} tables`);
+      }
+
+      // ── 5. Create storage bucket ──
+      await pipelineLog(ctx, "provisioning_storage", "📁 Creating storage bucket...");
+
+      const targetClient = createClient(supabaseUrl, serviceRoleKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+
+      const { error: bucketError } = await targetClient.storage.createBucket(bucketName, {
+        public: bucketSpec.public,
+        fileSizeLimit: bucketSpec.fileSizeLimit,
+      });
+
+      if (bucketError) {
+        if (bucketError.message?.includes("already exists")) {
+          bucketCreated = true;
+          await pipelineLog(ctx, "provisioning_bucket_exists", `✅ Bucket "${bucketName}" already exists`);
+        } else {
+          await pipelineLog(ctx, "provisioning_bucket_warn",
+            `⚠️ Bucket creation failed: ${bucketError.message}`,
+            { bucket: bucketName, error: bucketError.message });
+        }
+      } else {
+        bucketCreated = true;
+        await pipelineLog(ctx, "provisioning_bucket_ok", `✅ Storage bucket "${bucketName}" created (private)`);
+      }
+
+      // ── 6. Validate provisioning ──
+      await pipelineLog(ctx, "provisioning_validate", "🔍 Validating provisioning...");
+
+      if (tableResult.ok) {
+        const verifySQL = `SELECT table_name FROM information_schema.tables WHERE table_schema = '${schema}'`;
+        const verifyResult = await executeSQL(supabaseUrl, serviceRoleKey, verifySQL);
+        tablesValidated = verifyResult.ok; // If we can query, tables likely exist
+      }
     }
 
     // ── 7. Register provisioning in Project Brain ──
@@ -254,6 +297,16 @@ Deno.serve(async (req) => {
       storage_bucket: bucketName,
       bucket_created: bucketCreated,
       tables_validated: tablesValidated,
+      requires_manual_sql: requiresManualSql,
+      ...(requiresManualSql
+        ? {
+            pending_manual: {
+              table_sql: tableSQL,
+              rls_sql: rlsSQL,
+              bucket_spec: bucketSpec,
+            },
+          }
+        : {}),
       provisioned_at: new Date().toISOString(),
     };
 
@@ -289,12 +342,12 @@ Deno.serve(async (req) => {
     await pipelineLog(ctx, "provisioning_complete",
       `🗄️ Provisioning complete: ${tables.length} tables, RLS ${rlsResult.ok ? "✅" : "⚠️"}, bucket ${bucketCreated ? "✅" : "⚠️"}`);
 
-    return jsonResponse({ success: true, ...report });
+    return jsonResponse({ success: true, ...report }, 200, req);
 
   } catch (e) {
     console.error("supabase-provisioning-engine error:", e);
     if (jobId) await failJob(ctx, jobId, e instanceof Error ? e.message : "Unknown error");
     await updateInitiative(ctx, { stage_status: "schema_bootstrapped" }); // rollback
-    return errorResponse(e instanceof Error ? e.message : "Unknown error");
+    return errorResponse(e instanceof Error ? e.message : "Unknown error", 500, req);
   }
 });

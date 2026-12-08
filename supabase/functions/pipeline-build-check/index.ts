@@ -12,8 +12,8 @@
  *   OR: { files: [{ filePath, content }] } — direct file validation
  */
 
-import { createClient } from "npm:@supabase/supabase-js@2";
-import { handleCors, corsHeaders, jsonResponse, errorResponse } from "../_shared/cors.ts";
+import { handleCors, jsonResponse, errorResponse, notFoundOrForbiddenResponse } from "../_shared/cors.ts";
+import { authenticateWithRateLimit, requireInitiativeMembership } from "../_shared/auth.ts";
 import { validateBuildHealth, type FileArtifact } from "../_shared/build-health-validator.ts";
 
 Deno.serve(async (req) => {
@@ -21,19 +21,22 @@ Deno.serve(async (req) => {
   if (cors) return cors;
 
   try {
-    const authHeader = req.headers.get("Authorization");
-    if (!authHeader?.startsWith("Bearer ")) {
-      return errorResponse("Unauthorized", 401);
-    }
-    const token = authHeader.replace("Bearer ", "");
-
-    const serviceClient = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
-    );
+    const auth = await authenticateWithRateLimit(req, "pipeline-build-check");
+    if (auth instanceof Response) return auth;
+    const { user, serviceClient } = auth;
 
     const body = await req.json().catch(() => ({}));
     let files: FileArtifact[] = [];
+    let verifiedOrgId: string | null = null;
+
+    if (body.initiativeId) {
+      const membership = await requireInitiativeMembership(serviceClient, user.id, body.initiativeId, { req });
+      if (membership instanceof Response) return membership;
+      if (body.organizationId && body.organizationId !== membership.organizationId) {
+        return notFoundOrForbiddenResponse("Initiative", req);
+      }
+      verifiedOrgId = membership.organizationId;
+    }
 
     // Mode 1: Direct file validation
     if (body.files && Array.isArray(body.files)) {
@@ -45,6 +48,7 @@ Deno.serve(async (req) => {
         .from("agent_outputs")
         .select("raw_output, subtask_id")
         .eq("initiative_id", body.initiativeId)
+        .eq("organization_id", verifiedOrgId!)
         .eq("type", "code")
         .order("created_at", { ascending: true });
 
@@ -53,7 +57,7 @@ Deno.serve(async (req) => {
           success: false,
           error: "No artifacts found for initiative",
           deployable: false,
-        });
+        }, 200, req);
       }
 
       // Also fetch subtask file paths for mapping
@@ -83,7 +87,7 @@ Deno.serve(async (req) => {
 
       files = [...fileVersions.entries()].map(([filePath, content]) => ({ filePath, content }));
     } else {
-      return errorResponse("Missing 'files' array or 'initiativeId'", 400);
+      return errorResponse("Missing 'files' array or 'initiativeId'", 400, req);
     }
 
     if (files.length === 0) {
@@ -91,23 +95,23 @@ Deno.serve(async (req) => {
         success: false,
         error: "No valid files to validate",
         deployable: false,
-      });
+      }, 200, req);
     }
 
     // Run synthetic build validation
     const report = validateBuildHealth(files);
 
-    // Log result if we have an initiative
-    if (body.initiativeId && body.organizationId) {
+    // Log result if we have a verified initiative
+    if (body.initiativeId && verifiedOrgId) {
       serviceClient.from("audit_logs").insert({
-        user_id: body.userId || null,
+        user_id: auth.isServiceRole ? (body.userId || user.id) : user.id,
         action: "sprint211_build_check",
         category: "pipeline",
         entity_type: "initiatives",
         entity_id: body.initiativeId,
         message: `Sprint 211 Build Check: score=${report.summary.score}%, deployable=${report.deployable}, files=${files.length}`,
         severity: report.deployable ? "info" : "warning",
-        organization_id: body.organizationId,
+        organization_id: verifiedOrgId,
         metadata: {
           summary: report.summary,
           deployable: report.deployable,
@@ -127,9 +131,9 @@ Deno.serve(async (req) => {
       issues: report.issues,
       importValidation: report.importValidation,
       filesAnalyzed: files.length,
-    });
+    }, 200, req);
   } catch (e) {
     console.error("[pipeline-build-check] Error:", e);
-    return errorResponse(e instanceof Error ? e.message : "Internal error", 500);
+    return errorResponse(e instanceof Error ? e.message : "Internal error", 500, req);
   }
 });

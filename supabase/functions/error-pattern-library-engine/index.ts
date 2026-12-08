@@ -1,5 +1,5 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
+import { authenticate, requireOrgMembership } from "../_shared/auth.ts";
 import { normalizeErrorSignature, extractFileTypes, computePatternKey } from "../_shared/repair/error-signature-normalizer.ts";
 import { computeSuccessRate, computeConfidence } from "../_shared/contracts/repair-strategy-effectiveness.schema.ts";
 
@@ -21,25 +21,17 @@ Deno.serve(async (req) => {
   if (cors) return cors;
 
   try {
-    const authHeader = req.headers.get("Authorization");
-    const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
-    if (!serviceRoleKey) return errorResponse("Missing service role key", 500);
-
-    const isService = authHeader === `Bearer ${serviceRoleKey}`;
-    const sc = createClient(Deno.env.get("SUPABASE_URL")!, serviceRoleKey);
-
-    if (!isService) {
-      const uc = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_ANON_KEY")!, {
-        global: { headers: { Authorization: authHeader || "" } },
-      });
-      const { data: { user }, error } = await uc.auth.getUser();
-      if (error || !user) return errorResponse("Unauthorized", 401);
-    }
+    const auth = await authenticate(req);
+    if (auth instanceof Response) return auth;
+    const { user, serviceClient: sc } = auth;
 
     const body = await req.json();
     const { action, organization_id, initiative_id, time_window_days } = body;
-    if (!action) return errorResponse("action is required", 400);
-    if (!organization_id) return errorResponse("organization_id is required", 400);
+    if (!action) return errorResponse("action is required", 400, req);
+    if (!organization_id) return errorResponse("organization_id is required", 400, req);
+
+    const denied = await requireOrgMembership(sc, user.id, organization_id, { req });
+    if (denied) return denied;
 
     switch (action) {
       // ══════════════════════════════════════════

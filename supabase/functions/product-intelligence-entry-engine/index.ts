@@ -1,4 +1,4 @@
-import { createClient } from 'npm:@supabase/supabase-js@2';
+import { authenticateWithRateLimit, requireOrgMembership } from '../_shared/auth.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -8,24 +8,28 @@ const corsHeaders = {
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response(null, { headers: corsHeaders });
 
-  const supabaseUrl = Deno.env.get('SUPABASE_URL');
-  const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
-  if (!supabaseUrl || !serviceRoleKey) return json({ error: 'Server configuration error' }, 500);
-
-  const supabase = createClient(supabaseUrl, serviceRoleKey);
+  const auth = await authenticateWithRateLimit(req, 'product-intelligence-entry-engine');
+  if (auth instanceof Response) return auth;
+  const supabase = auth.serviceClient;
 
   try {
-    const { action, params } = await req.json();
+    const body = await req.json();
+    const { action, params } = body;
+    const orgId = params?.organization_id ?? body.organization_id;
+    const denied = await requireOrgMembership(supabase, auth.user.id, orgId, { req });
+    if (denied) return denied;
+    const scopedParams = { ...(params || {}), organization_id: orgId };
+
     switch (action) {
-      case 'overview': return await handleOverview(supabase, params);
-      case 'ingest_signals': return await handleIngestSignals(supabase, params);
-      case 'analyze_friction': return await handleAnalyzeFriction(supabase, params);
-      case 'detect_opportunities': return await handleDetectOpportunities(supabase, params);
-      case 'correlate_architecture': return await handleCorrelateArchitecture(supabase, params);
-      case 'correlate_profiles': return await handleCorrelateProfiles(supabase, params);
-      case 'prioritize': return await handlePrioritize(supabase, params);
-      case 'outcomes': return await handleOutcomes(supabase, params);
-      case 'explain': return await handleExplain(supabase, params);
+      case 'overview': return await handleOverview(supabase, scopedParams);
+      case 'ingest_signals': return await handleIngestSignals(supabase, scopedParams);
+      case 'analyze_friction': return await handleAnalyzeFriction(supabase, scopedParams);
+      case 'detect_opportunities': return await handleDetectOpportunities(supabase, scopedParams);
+      case 'correlate_architecture': return await handleCorrelateArchitecture(supabase, scopedParams);
+      case 'correlate_profiles': return await handleCorrelateProfiles(supabase, scopedParams);
+      case 'prioritize': return await handlePrioritize(supabase, scopedParams);
+      case 'outcomes': return await handleOutcomes(supabase, scopedParams);
+      case 'explain': return await handleExplain(supabase, scopedParams);
       default: return json({ error: `Unknown action: ${action}` }, 400);
     }
   } catch (error) {

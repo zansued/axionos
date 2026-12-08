@@ -1,4 +1,4 @@
-import { createClient } from 'npm:@supabase/supabase-js@2';
+import { authenticateWithRateLimit, requireOrgMembership } from '../_shared/auth.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -8,24 +8,28 @@ const corsHeaders = {
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response(null, { headers: corsHeaders });
 
-  const supabaseUrl = Deno.env.get('SUPABASE_URL');
-  const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
-  if (!supabaseUrl || !serviceRoleKey) return json({ error: 'Server configuration error' }, 500);
-
-  const supabase = createClient(supabaseUrl, serviceRoleKey);
+  const auth = await authenticateWithRateLimit(req, 'operating-profiles-engine');
+  if (auth instanceof Response) return auth;
+  const supabase = auth.serviceClient;
 
   try {
-    const { action, params } = await req.json();
+    const body = await req.json();
+    const { action, params } = body;
+    const orgId = params?.organization_id ?? body.organization_id;
+    const denied = await requireOrgMembership(supabase, auth.user.id, orgId, { req });
+    if (denied) return denied;
+    const scopedParams = { ...(params || {}), organization_id: orgId };
+
     switch (action) {
-      case 'overview': return await handleOverview(supabase, params);
-      case 'build_profiles': return await handleBuildProfiles(supabase, params);
-      case 'compose_policy_packs': return await handleComposePolicyPacks(supabase, params);
-      case 'recommend_profile': return await handleRecommendProfile(supabase, params);
-      case 'compare_profiles': return await handleCompareProfiles(supabase, params);
-      case 'bind_profile': return await handleBindProfile(supabase, params);
-      case 'manage_override': return await handleManageOverride(supabase, params);
-      case 'outcomes': return await handleOutcomes(supabase, params);
-      case 'explain': return await handleExplain(supabase, params);
+      case 'overview': return await handleOverview(supabase, scopedParams);
+      case 'build_profiles': return await handleBuildProfiles(supabase, scopedParams);
+      case 'compose_policy_packs': return await handleComposePolicyPacks(supabase, scopedParams);
+      case 'recommend_profile': return await handleRecommendProfile(supabase, scopedParams);
+      case 'compare_profiles': return await handleCompareProfiles(supabase, scopedParams);
+      case 'bind_profile': return await handleBindProfile(supabase, scopedParams);
+      case 'manage_override': return await handleManageOverride(supabase, scopedParams);
+      case 'outcomes': return await handleOutcomes(supabase, scopedParams);
+      case 'explain': return await handleExplain(supabase, scopedParams);
       default: return json({ error: `Unknown action: ${action}` }, 400);
     }
   } catch (error) {

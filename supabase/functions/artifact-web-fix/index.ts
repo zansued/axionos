@@ -1,9 +1,6 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
-
-const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-supabase-client-platform, x-supabase-client-platform-version, x-supabase-client-runtime, x-supabase-client-runtime-version",
-};
+import { handleCors, jsonResponse, errorResponse, notFoundOrForbiddenResponse } from "../_shared/cors.ts";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
+import { isValidUuid } from "../_shared/url-safety.ts";
 
 /**
  * artifact-web-fix: Agente especializado que pesquisa soluções na web
@@ -18,40 +15,34 @@ const corsHeaders = {
  */
 
 Deno.serve(async (req) => {
-  if (req.method === "OPTIONS") {
-    return new Response(null, { headers: corsHeaders });
-  }
+  const cors = handleCors(req);
+  if (cors) return cors;
 
   try {
-    const authHeader = req.headers.get("authorization");
-    if (!authHeader) {
-      return new Response(JSON.stringify({ error: "No authorization" }), {
-        status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-
-    const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-    const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-    const client = createClient(supabaseUrl, serviceKey);
+    const auth = await authenticateWithRateLimit(req, "artifact-web-fix");
+    if (auth instanceof Response) return auth;
+    const { user, serviceClient: client } = auth;
 
     const { artifact_id, initiative_id } = await req.json();
-    if (!artifact_id) {
-      return new Response(JSON.stringify({ error: "artifact_id required" }), {
-        status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+    if (!isValidUuid(artifact_id)) {
+      return errorResponse("Valid artifact_id required", 400, req);
     }
 
-    // 1. Load artifact
+    // 1. Load artifact and enforce tenant membership + RBAC before ANY AI call or mutation
     const { data: artifact, error: artErr } = await client
       .from("agent_outputs")
       .select("*")
       .eq("id", artifact_id)
-      .single();
+      .maybeSingle();
     if (artErr || !artifact) {
-      return new Response(JSON.stringify({ error: "Artifact not found" }), {
-        status: 404, headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+      return notFoundOrForbiddenResponse("Artifact", req);
     }
+
+    const denied = await requireOrgMembership(client, user.id, artifact.organization_id, {
+      allowedRoles: ["owner", "admin", "editor"],
+      req,
+    });
+    if (denied) return denied;
 
     // 2. Load last reviews to understand the problem
     const { data: reviews } = await client
@@ -71,10 +62,11 @@ Deno.serve(async (req) => {
 
     // 4. Load project context: other approved artifacts for type reference
     let projectContext = "";
-    if (initiative_id) {
+    if (initiative_id && isValidUuid(initiative_id)) {
       const { data: approvedArtifacts } = await client
         .from("agent_outputs")
         .select("summary, raw_output, type")
+        .eq("organization_id", artifact.organization_id)
         .eq("initiative_id", initiative_id)
         .eq("status", "approved")
         .limit(10);
@@ -111,9 +103,7 @@ Deno.serve(async (req) => {
     // 5. Use Lovable AI to research the error and generate fix
     const LOVABLE_API_KEY = Deno.env.get("LOVABLE_API_KEY");
     if (!LOVABLE_API_KEY) {
-      return new Response(JSON.stringify({ error: "LOVABLE_API_KEY not configured" }), {
-        status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+      return errorResponse("LOVABLE_API_KEY not configured", 500, req);
     }
 
     // Step A: Research the problem
@@ -161,9 +151,7 @@ What is the correct implementation? Provide the exact code patterns needed.`,
     if (!researchResponse.ok) {
       const errText = await researchResponse.text();
       console.error("AI research failed:", researchResponse.status, errText);
-      return new Response(JSON.stringify({ error: "AI research failed", status: researchResponse.status }), {
-        status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+      return jsonResponse({ error: "AI research failed", status: researchResponse.status }, 500, req);
     }
 
     const researchData = await researchResponse.json();
@@ -212,9 +200,7 @@ Return the COMPLETE corrected artifact.`,
     if (!fixResponse.ok) {
       const errText = await fixResponse.text();
       console.error("AI fix failed:", fixResponse.status, errText);
-      return new Response(JSON.stringify({ error: "AI fix failed" }), {
-        status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+      return errorResponse("AI fix failed", 500, req);
     }
 
     const fixData = await fixResponse.json();
@@ -222,12 +208,10 @@ Return the COMPLETE corrected artifact.`,
     fixedContent = fixedContent.replace(/^```[\w]*\n?/, "").replace(/\n?```\s*$/, "").trim();
 
     if (!fixedContent || fixedContent.length < 50) {
-      return new Response(JSON.stringify({ error: "Fix Agent produced insufficient output" }), {
-        status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+      return errorResponse("Fix Agent produced insufficient output", 500, req);
     }
 
-    // 6. Update artifact
+    // 6. Update artifact (scoped by organization_id)
     const isCode = artifact.type === "code";
     const newRawOutput = isCode
       ? { ...(typeof artifact.raw_output === "object" ? artifact.raw_output : {}), content: fixedContent, text: fixedContent }
@@ -237,38 +221,27 @@ Return the COMPLETE corrected artifact.`,
       raw_output: newRawOutput,
       status: "pending_review", // Keep in review for human verification
       updated_at: new Date().toISOString(),
-    }).eq("id", artifact_id);
+    }).eq("id", artifact_id).eq("organization_id", artifact.organization_id);
 
-    // Record the web-fix review
-    const userClient = createClient(supabaseUrl, Deno.env.get("SUPABASE_ANON_KEY")!, {
-      global: { headers: { Authorization: authHeader } },
-    });
-    const { data: { user } } = await userClient.auth.getUser();
-
+    // Record the web-fix review using already-authenticated user.id
     await client.from("artifact_reviews").insert({
       output_id: artifact_id,
-      reviewer_id: user?.id || "system",
+      reviewer_id: user.id,
       action: "web_research_fix",
       previous_status: artifact.status,
       new_status: "pending_review",
       comment: `Correção via pesquisa web (Lovable AI). Insight: ${researchInsight.slice(0, 200)}...`,
     });
 
-    return new Response(JSON.stringify({
+    return jsonResponse({
       success: true,
       message: "Artefato corrigido com pesquisa web. Revise e aprove.",
       research_summary: researchInsight.slice(0, 500),
-    }), {
-      headers: { ...corsHeaders, "Content-Type": "application/json" },
-    });
+    }, 200, req);
 
   } catch (error) {
     console.error("artifact-web-fix error:", error);
-    return new Response(JSON.stringify({
-      error: error instanceof Error ? error.message : "Unknown error",
-    }), {
-      status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" },
-    });
+    return errorResponse(error instanceof Error ? error.message : "Unknown error", 500, req);
   }
 });
 

@@ -48,7 +48,7 @@ interface GitConnection {
   repo_owner: string;
   repo_name: string;
   default_branch: string;
-  github_token?: string | null;
+  has_token?: boolean;
 }
 
 interface InitiativeDetailProps {
@@ -57,7 +57,11 @@ interface InitiativeDetailProps {
   stories?: any[];
   runningStage: string | null;
   gitConnections?: GitConnection[];
-  onRunStage: (stage: string, comment?: string, publishParams?: { github_token: string; owner: string; repo: string; base_branch: string }) => void;
+  onRunStage: (
+    stage: string,
+    comment?: string,
+    publishParams?: { github_token?: string; connection_id?: string; owner: string; repo: string; base_branch: string }
+  ) => void;
   onApprove: () => void;
   onRollbackToStage?: (macroKey: string) => void;
   onDelete?: () => void;
@@ -91,30 +95,26 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
   const [selectedConnectionId, setSelectedConnectionId] = useState(gitConnections[0]?.id || "manual");
   const [saveToken, setSaveToken] = useState(true);
 
-  // Load saved token when connection changes
-  useEffect(() => {
-    if (selectedConnectionId && selectedConnectionId !== "manual") {
-      const conn = gitConnections.find(c => c.id === selectedConnectionId);
-      if (conn?.github_token) {
-        setGhToken(conn.github_token);
-      }
-    }
-  }, [selectedConnectionId, gitConnections]);
+  const selectedConn =
+    selectedConnectionId && selectedConnectionId !== "manual"
+      ? gitConnections.find((c) => c.id === selectedConnectionId)
+      : undefined;
+  const hasServerToken = Boolean(selectedConn?.has_token);
 
   const handleSelectConnection = (connId: string) => {
     setSelectedConnectionId(connId);
+    // Always clear typed token when switching connections to prevent cross-connection reuse
+    setGhToken("");
     if (connId === "manual") {
       setGhOwner("");
       setGhRepo("");
       setGhBranch("main");
-      setGhToken("");
     } else {
-      const conn = gitConnections.find(c => c.id === connId);
+      const conn = gitConnections.find((c) => c.id === connId);
       if (conn) {
         setGhOwner(conn.repo_owner);
         setGhRepo(conn.repo_name);
         setGhBranch(conn.default_branch);
-        if (conn.github_token) setGhToken(conn.github_token);
       }
     }
   };
@@ -127,12 +127,13 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
   };
 
   const handlePublish = async () => {
-    if (!ghToken || !ghOwner) return;
-    // Save token to git_connection if requested
-    if (saveToken && selectedConnectionId && selectedConnectionId !== "manual") {
+    const trimmedToken = ghToken.trim();
+    if ((!trimmedToken && !hasServerToken) || !ghOwner) return;
+    // Save newly typed token to git_connections if requested (write-only from browser)
+    if (trimmedToken && saveToken && selectedConnectionId && selectedConnectionId !== "manual") {
       const { error } = await supabase
         .from("git_connections")
-        .update({ github_token: ghToken } as any)
+        .update({ github_token: trimmedToken } as any)
         .eq("id", selectedConnectionId);
       if (error) {
         console.error("Failed to save token:", error);
@@ -140,7 +141,16 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
         publishToast({ title: "Token salvo na conexão Git" });
       }
     }
-    onRunStage("publish", undefined, { github_token: ghToken, owner: ghOwner, repo: ghRepo, base_branch: ghBranch || "main" });
+    onRunStage("publish", undefined, {
+      ...(trimmedToken ? { github_token: trimmedToken } : {}),
+      ...(selectedConnectionId && selectedConnectionId !== "manual"
+        ? { connection_id: selectedConnectionId }
+        : {}),
+      owner: ghOwner,
+      repo: ghRepo,
+      base_branch: ghBranch || "main",
+    });
+    setGhToken("");
     setPublishOpen(false);
   };
 
@@ -368,7 +378,13 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
           <div className="space-y-3">
             <div>
               <Label htmlFor="gh-token" className="text-xs">GitHub Token (PAT com escopo <code className="text-[10px] bg-muted px-1 rounded">repo</code>)</Label>
-              <Input id="gh-token" type="password" placeholder="ghp_..." value={ghToken} onChange={(e) => setGhToken(e.target.value)} />
+              <Input
+                id="gh-token"
+                type="password"
+                placeholder={hasServerToken ? "Usando token salvo no servidor (opcional substituir)" : "ghp_..."}
+                value={ghToken}
+                onChange={(e) => setGhToken(e.target.value)}
+              />
               {gitConnections.length > 0 && (
                 <div className="mt-2">
                   <Label className="text-xs text-muted-foreground">Ou usar token de uma conexão existente:</Label>
@@ -380,7 +396,7 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
                       <SelectItem value="manual">Inserir manualmente</SelectItem>
                       {gitConnections.map(conn => (
                         <SelectItem key={conn.id} value={conn.id}>
-                          {conn.repo_owner}/{conn.repo_name} {conn.github_token ? "🔑" : ""}
+                          {conn.repo_owner}/{conn.repo_name} {conn.has_token ? "🔑" : ""}
                         </SelectItem>
                       ))}
                     </SelectContent>
@@ -408,7 +424,7 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
             <Button variant="outline" onClick={() => setPublishOpen(false)}>Cancelar</Button>
             <Button
               onClick={handlePublish}
-              disabled={!ghToken || !ghOwner}
+              disabled={(!ghToken.trim() && !hasServerToken) || !ghOwner}
               className="gap-1.5"
             >
               <Rocket className="h-4 w-4" />

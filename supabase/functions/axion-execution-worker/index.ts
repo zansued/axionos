@@ -19,8 +19,9 @@
  * This worker is NOT a fast path. It is a governed downstream executor.
  */
 
-import { createClient } from "npm:@supabase/supabase-js@2";
+import type { SupabaseClient } from "npm:@supabase/supabase-js@2";
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
+import { requireWebhookOrServiceRole } from "../_shared/auth.ts";
 
 const GITHUB_API = "https://api.github.com";
 
@@ -142,7 +143,7 @@ async function applyToGitHub(
 // ── Audit Event Writer ──
 
 async function writeAuditEvent(
-  supabaseClient: ReturnType<typeof createClient>,
+  supabaseClient: SupabaseClient,
   actionId: string,
   orgId: string,
   eventType: string,
@@ -173,26 +174,10 @@ Deno.serve(async (req) => {
   if (corsRes) return corsRes;
 
   try {
-    // Auth guard: only allow service_role or webhook secret callers
-    const authHeader = req.headers.get("Authorization");
-    const webhookSecret = Deno.env.get("SYNKRAIOS_WEBHOOK_SECRET");
-    const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
-
-    let authorized = false;
-    if (webhookSecret && authHeader === `Bearer ${webhookSecret}`) {
-      authorized = true;
-    } else if (authHeader?.startsWith("Bearer ") && serviceRoleKey) {
-      // Accept service_role token (internal invocation)
-      authorized = true;
-    }
-    if (!authorized) {
-      return errorResponse("Unauthorized — internal worker only", 401, req);
-    }
-
-    const supabaseClient = createClient(
-      Deno.env.get("SUPABASE_URL") ?? "",
-      serviceRoleKey ?? "",
-    );
+    // Auth guard: strictly require service_role or configured webhook secret (timing-safe)
+    const auth = requireWebhookOrServiceRole(req);
+    if (auth instanceof Response) return auth;
+    const supabaseClient = auth.serviceClient;
 
     // 1. Fetch pending actions from registry (queued + bolt-type triggers)
     const { data: queuedActions } = await supabaseClient

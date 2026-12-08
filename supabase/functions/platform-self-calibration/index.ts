@@ -1,5 +1,6 @@
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { authenticate, AuthContext, requireOrgMembership } from "../_shared/auth.ts";
+import { isValidUuid } from "../_shared/url-safety.ts";
 import { interpretCalibrationSignals } from "../_shared/platform-calibration/platform-calibration-signal-interpreter.ts";
 import { generateProposals } from "../_shared/platform-calibration/platform-calibration-proposal-engine.ts";
 import { validateProposal } from "../_shared/platform-calibration/platform-calibration-guardrails.ts";
@@ -35,9 +36,9 @@ Deno.serve(async (req) => {
     const body = await req.json();
     const { action, organization_id } = body;
 
-    if (!organization_id) return errorResponse("organization_id required", 400);
+    if (!isValidUuid(organization_id)) return errorResponse("Valid organization_id required", 400, req);
 
-    const memberCheck = await requireOrgMembership(sc, user.id, organization_id);
+    const memberCheck = await requireOrgMembership(sc, user.id, organization_id, { req });
     if (memberCheck instanceof Response) return memberCheck;
 
     // ─── OVERVIEW ───

@@ -1,4 +1,4 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 import { filterPolicyRelevantSignals, aggregatePolicySignals, filterWeakPolicyGroups } from "../_shared/policy-tuning/policy-tuning-aggregation.ts";
 import { generatePolicyTuningProposals, downgradeWeakProposals } from "../_shared/policy-tuning/policy-tuning-proposal-generator.ts";
 import { validateReviewTransition } from "../_shared/policy-tuning/policy-tuning-proposal-types.ts";
@@ -14,10 +14,11 @@ Deno.serve(async (req) => {
     return new Response(null, { headers: corsHeaders });
   }
 
+  const auth = await authenticateWithRateLimit(req, "policy-tuning-hooks");
+  if (auth instanceof Response) return auth;
+
   try {
-    const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-    const supabaseKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-    const supabase = createClient(supabaseUrl, supabaseKey);
+    const supabase = auth.serviceClient;
 
     const body = await req.json();
     const { action, organization_id } = body;
@@ -27,6 +28,9 @@ Deno.serve(async (req) => {
         status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }
+
+    const denied = await requireOrgMembership(supabase, auth.user.id, organization_id, { req });
+    if (denied) return denied;
 
     // ── Generate proposals from recent learning signals ──
     if (action === "generate") {
@@ -127,6 +131,7 @@ Deno.serve(async (req) => {
         .from("policy_tuning_proposals")
         .select("review_status")
         .eq("id", proposal_id)
+        .eq("organization_id", organization_id)
         .single();
 
       if (fetchErr || !existing) {
@@ -145,7 +150,8 @@ Deno.serve(async (req) => {
       const { error: upErr } = await supabase
         .from("policy_tuning_proposals")
         .update({ review_status: new_status, updated_at: new Date().toISOString() })
-        .eq("id", proposal_id);
+        .eq("id", proposal_id)
+        .eq("organization_id", organization_id);
 
       if (upErr) throw upErr;
 

@@ -1,4 +1,4 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -8,11 +8,17 @@ const corsHeaders = {
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
+  const auth = await authenticateWithRateLimit(req, "change-advisory-orchestrator");
+  if (auth instanceof Response) return auth;
+
   try {
-    const sc = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
+    const sc = auth.serviceClient;
     const body = await req.json();
     const { action, organization_id, ...params } = body;
     if (!organization_id) throw new Error("organization_id required");
+
+    const denied = await requireOrgMembership(sc, auth.user.id, organization_id, { req });
+    if (denied) return denied;
 
     const json = (d: unknown) => new Response(JSON.stringify(d), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
 
@@ -65,7 +71,7 @@ Deno.serve(async (req) => {
     if (action === "review_agenda") {
       const { agenda_id, status } = params;
       if (!agenda_id || !status) throw new Error("agenda_id and status required");
-      const { error } = await sc.from("architecture_change_agendas").update({ status }).eq("id", agenda_id);
+      const { error } = await sc.from("architecture_change_agendas").update({ status }).eq("id", agenda_id).eq("organization_id", organization_id);
       if (error) throw error;
       return json({ success: true });
     }
@@ -73,7 +79,7 @@ Deno.serve(async (req) => {
     if (action === "explain") {
       const { agenda_id } = params;
       if (!agenda_id) throw new Error("agenda_id required");
-      const { data: agenda } = await sc.from("architecture_change_agendas").select("*").eq("id", agenda_id).single();
+      const { data: agenda } = await sc.from("architecture_change_agendas").select("*").eq("id", agenda_id).eq("organization_id", organization_id).single();
       if (!agenda) throw new Error("Agenda not found");
       return json({
         agenda,

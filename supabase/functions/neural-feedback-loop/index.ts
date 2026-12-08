@@ -1,5 +1,5 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
+import { requireServiceRole } from "../_shared/auth.ts";
 import { callAI } from "../_shared/ai-client.ts";
 import { logSecurityAudit } from "../_shared/security-audit.ts";
 
@@ -8,16 +8,10 @@ Deno.serve(async (req) => {
   if (corsRes) return corsRes;
 
   try {
-    // Internal worker — validate caller has service_role or valid user JWT
-    const authHeader = req.headers.get("Authorization");
-    if (!authHeader?.startsWith("Bearer ")) {
-      return errorResponse("Unauthorized", 401, req);
-    }
-
-    const supabaseClient = createClient(
-      Deno.env.get("SUPABASE_URL") ?? "",
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? ""
-    );
+    // Internal worker — strictly require service_role
+    const auth = requireServiceRole(req);
+    if (auth instanceof Response) return auth;
+    const supabaseClient = auth.serviceClient;
 
     const { signalType, outcome, payload, orgId, initiativeId } = await req.json();
 

@@ -3,7 +3,8 @@
 // Chain: Code Architect → Developer → Integration Agent
 
 import { createClient } from "npm:@supabase/supabase-js@2";
-import { handleCors, corsHeaders, jsonResponse, errorResponse } from "../_shared/cors.ts";
+import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
+import { requireServiceRole } from "../_shared/auth.ts";
 import { callAI } from "../_shared/ai-client.ts";
 import { pipelineLog, recordAgentMessage, createJob, completeJob, failJob } from "../_shared/pipeline-helpers.ts";
 import { sanitizePackageJson, DETERMINISTIC_FILES, FORBIDDEN_RUNTIME_PACKAGES, validateFileImports } from "../_shared/code-sanitizers.ts";
@@ -83,16 +84,13 @@ Deno.serve(async (req) => {
   const wallClockTimer = setTimeout(() => { wallClockExceeded = true; }, WALL_CLOCK_LIMIT_MS);
 
   try {
-    // Workers are invoked internally by the orchestrator — authenticate via service role
-    const authHeader = req.headers.get("Authorization");
-    if (!authHeader?.startsWith("Bearer ")) {
-      return errorResponse("Unauthorized", 401);
+    // Workers are invoked internally by the orchestrator — strictly require service_role
+    const auth = requireServiceRole(req);
+    if (auth instanceof Response) {
+      clearTimeout(wallClockTimer);
+      return auth;
     }
-
-    const serviceClient = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!
-    );
+    const { serviceClient } = auth;
 
     const payload: WorkerPayload = await req.json();
     const apiKey = Deno.env.get("LOVABLE_API_KEY") || "";
@@ -308,7 +306,7 @@ ${guardrailsBlock}`,
         }).eq("id", payload.subtaskId);
         if (jobId) await failJob(ctx, jobId, "Wall-clock timeout: only architect call completed, subtask reset for retry");
         clearTimeout(wallClockTimer);
-        return jsonResponse({ success: false, error: "Wall-clock timeout after architect call", partial: true }, 200);
+        return jsonResponse({ success: false, error: "Wall-clock timeout after architect call", partial: true }, 200, req);
       }
 
       const devResult = await callAI(apiKey,
@@ -356,7 +354,7 @@ ${guardrailsBlock}`,
         ]);
         if (jobId) await completeJob(ctx, jobId, { file_path: payload.filePath, wave: payload.waveNum, timeout_saved: true }, { model: devModel, costUsd: totalCost });
         clearTimeout(wallClockTimer);
-        return jsonResponse({ success: true, filePath: payload.filePath, tokens: totalTokens, costUsd: totalCost, timeout_saved: true });
+        return jsonResponse({ success: true, filePath: payload.filePath, tokens: totalTokens, costUsd: totalCost, timeout_saved: true }, 200, req);
       }
 
       const integrationResult = await callAI(apiKey,
@@ -702,7 +700,7 @@ Verifique integração e retorne o código final (corrigido se necessário).`,
       costUsd: totalCost,
       model: devModel,
       ox3_metrics: workerMetrics,
-    });
+    }, 200, req);
 
   } catch (e) {
     clearTimeout(wallClockTimer);
@@ -749,6 +747,6 @@ Verifique integração e retorne o código final (corrigido se necessário).`,
     return jsonResponse({
       success: false,
       error: e instanceof Error ? e.message : "Unknown worker error",
-    }, 500);
+    }, 500, req);
   }
 });

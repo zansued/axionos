@@ -1,49 +1,25 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
-import { corsHeaders } from "../_shared/cors.ts";
+import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
+import { authenticateWithRateLimit, requireInitiativeMembership } from "../_shared/auth.ts";
 import {
   computeOutcomeStatus,
   type InitiativeObservability,
 } from "../_shared/contracts/initiative-observability.schema.ts";
 
 Deno.serve(async (req) => {
-  if (req.method === "OPTIONS") {
-    return new Response(null, { headers: corsHeaders });
-  }
+  const cors = handleCors(req);
+  if (cors) return cors;
 
   try {
-    const authHeader = req.headers.get("Authorization");
-    if (!authHeader) {
-      return new Response(JSON.stringify({ error: "No authorization" }), {
-        status: 401,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
+    const auth = await authenticateWithRateLimit(req, "initiative-observability-engine");
+    if (auth instanceof Response) return auth;
+    const { user, serviceClient } = auth;
 
-    const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-    const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-    const serviceClient = createClient(supabaseUrl, serviceKey);
+    const body = await req.json();
+    const { initiative_id } = body;
 
-    const { initiative_id } = await req.json();
-    if (!initiative_id) {
-      return new Response(JSON.stringify({ error: "initiative_id required" }), {
-        status: 400,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-
-    // Fetch initiative
-    const { data: initiative, error: initErr } = await serviceClient
-      .from("initiatives")
-      .select("*")
-      .eq("id", initiative_id)
-      .single();
-
-    if (initErr || !initiative) {
-      return new Response(JSON.stringify({ error: "Initiative not found" }), {
-        status: 404,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
+    const membership = await requireInitiativeMembership(serviceClient, user.id, initiative_id, { req });
+    if (membership instanceof Response) return membership;
+    const initiative = membership.initiative as any;
 
     // Fetch all jobs for this initiative
     const { data: jobs } = await serviceClient
@@ -200,14 +176,9 @@ Deno.serve(async (req) => {
       { onConflict: "initiative_id" },
     );
 
-    return new Response(JSON.stringify(observability), {
-      headers: { ...corsHeaders, "Content-Type": "application/json" },
-    });
+    return jsonResponse(observability, 200, req);
   } catch (e: any) {
     console.error("Initiative observability error:", e);
-    return new Response(JSON.stringify({ error: e.message }), {
-      status: 500,
-      headers: { ...corsHeaders, "Content-Type": "application/json" },
-    });
+    return errorResponse(e.message || "Unknown error", 500, req);
   }
 });

@@ -1,4 +1,4 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { authenticate, requireOrgMembership } from "../_shared/auth.ts";
 import { runReflectiveValidation } from "../_shared/reflexive-governance/reflective-validation-runner.ts";
 import { explainRevisionAudit } from "../_shared/reflexive-governance/reflective-audit-explainer.ts";
 
@@ -11,20 +11,18 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
   try {
-    const supabase = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
-    );
-
-    const authHeader = req.headers.get("Authorization");
-    if (!authHeader) return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401, headers: corsHeaders });
-
-    const token = authHeader.replace("Bearer ", "");
-    const { data: { user }, error: authErr } = await supabase.auth.getUser(token);
-    if (authErr || !user) return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401, headers: corsHeaders });
+    const auth = await authenticate(req);
+    if (auth instanceof Response) return auth;
+    const { user, serviceClient: supabase } = auth;
 
     const body = await req.json();
     const { action, ...params } = body;
+    const organization_id = params.organization_id;
+    if (!organization_id) {
+      return new Response(JSON.stringify({ error: "organization_id required" }), { status: 400, headers: corsHeaders });
+    }
+    const denied = await requireOrgMembership(supabase, user.id, organization_id, { req });
+    if (denied) return denied;
 
     switch (action) {
       case "register_revision_event": {
@@ -95,7 +93,7 @@ Deno.serve(async (req) => {
           audit_status: "validated",
           observed_outcome: params.observed_outcome || "",
           updated_at: new Date().toISOString(),
-        }).eq("id", params.revision_event_id);
+        }).eq("id", params.revision_event_id).eq("organization_id", organization_id);
 
         return new Response(JSON.stringify({ success: true, result }), { headers: corsHeaders });
       }
@@ -128,7 +126,7 @@ Deno.serve(async (req) => {
           await supabase.from("self_revision_events").update({
             audit_status: "reviewed",
             updated_at: new Date().toISOString(),
-          }).eq("id", params.revision_event_id);
+          }).eq("id", params.revision_event_id).eq("organization_id", organization_id);
         }
 
         if (error) return new Response(JSON.stringify({ error: error.message }), { status: 400, headers: corsHeaders });

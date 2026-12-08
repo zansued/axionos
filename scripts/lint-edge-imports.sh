@@ -46,7 +46,7 @@ check_file() {
 
 for file in $(find "$FUNCTIONS_DIR" -name "*.ts" -not -path "*node_modules*"); do
   CHECKED=$((CHECKED + 1))
-  if ! check_file "$file" > /dev/null 2>&1; then
+  if check_file "$file" > /dev/null 2>&1; then
     continue
   fi
   

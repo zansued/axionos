@@ -1,5 +1,5 @@
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
-import { authenticate } from "../_shared/auth.ts";
+import { authenticate, requireOrgMembership } from "../_shared/auth.ts";
 
 Deno.serve(async (req: Request) => {
   const cors = handleCors(req);
@@ -8,10 +8,13 @@ Deno.serve(async (req: Request) => {
   try {
     const authResult = await authenticate(req);
     if (authResult instanceof Response) return authResult;
-    const { serviceClient } = authResult;
+    const { user, serviceClient } = authResult;
 
     const { action, organization_id, posture_id } = await req.json();
-    if (!organization_id) return errorResponse("organization_id required", 400);
+    if (!organization_id) return errorResponse("organization_id required", 400, req);
+
+    const denied = await requireOrgMembership(serviceClient, user.id, organization_id, { req });
+    if (denied) return denied;
 
     switch (action) {
       case "overview": {
@@ -49,20 +52,20 @@ Deno.serve(async (req: Request) => {
       }
 
       case "region_detail": {
-        if (!posture_id) return errorResponse("posture_id required", 400);
-        const [{ data: posture }, { data: decisions }, { data: events }] = await Promise.all([
-          serviceClient.from("region_execution_postures").select("*").eq("id", posture_id).maybeSingle(),
+        if (!posture_id) return errorResponse("posture_id required", 400, req);
+        const { data: posture } = await serviceClient.from("region_execution_postures").select("*").eq("id", posture_id).eq("organization_id", organization_id).maybeSingle();
+        if (!posture) return errorResponse("Not found", 404, req);
+        const [{ data: decisions }, { data: events }] = await Promise.all([
           serviceClient.from("region_failover_decisions").select("*").eq("posture_id", posture_id).order("created_at", { ascending: false }),
           serviceClient.from("region_recovery_events").select("*").eq("posture_id", posture_id).order("created_at", { ascending: false }),
         ]);
-        if (!posture) return errorResponse("Not found", 404);
         return jsonResponse({ posture, decisions: decisions || [], events: events || [] });
       }
 
       case "explain_recovery": {
-        if (!posture_id) return errorResponse("posture_id required", 400);
-        const { data: posture } = await serviceClient.from("region_execution_postures").select("*").eq("id", posture_id).maybeSingle();
-        if (!posture) return errorResponse("Not found", 404);
+        if (!posture_id) return errorResponse("posture_id required", 400, req);
+        const { data: posture } = await serviceClient.from("region_execution_postures").select("*").eq("id", posture_id).eq("organization_id", organization_id).maybeSingle();
+        if (!posture) return errorResponse("Not found", 404, req);
         const { data: decisions } = await serviceClient.from("region_failover_decisions").select("*").eq("posture_id", posture_id);
 
         const explanations: string[] = [];

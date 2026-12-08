@@ -1,4 +1,4 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -11,13 +11,16 @@ Deno.serve(async (req) => {
     return new Response(null, { headers: corsHeaders });
   }
 
+  const auth = await authenticateWithRateLimit(req, "cross-context-doctrine-adaptation");
+  if (auth instanceof Response) return auth;
+
   try {
-    const supabase = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!
-    );
+    const supabase = auth.serviceClient;
 
     const { action, organization_id, ...params } = await req.json();
+
+    const denied = await requireOrgMembership(supabase, auth.user.id, organization_id, { req });
+    if (denied) return denied;
 
     switch (action) {
       case "overview": {
@@ -66,8 +69,8 @@ Deno.serve(async (req) => {
         const { doctrine_id, context_profile_id, target_subject_type, target_subject_id } = params;
 
         const [docRes, ctxRes, rulesRes] = await Promise.all([
-          supabase.from("institutional_doctrines").select("*").eq("id", doctrine_id).single(),
-          supabase.from("doctrine_context_profiles").select("*").eq("id", context_profile_id).single(),
+          supabase.from("institutional_doctrines").select("*").eq("id", doctrine_id).eq("organization_id", organization_id).single(),
+          supabase.from("doctrine_context_profiles").select("*").eq("id", context_profile_id).eq("organization_id", organization_id).single(),
           supabase.from("doctrine_adaptation_rules").select("*").eq("organization_id", organization_id).eq("doctrine_id", doctrine_id).eq("context_profile_id", context_profile_id).eq("active", true),
         ]);
 
@@ -198,13 +201,14 @@ Deno.serve(async (req) => {
           .from("doctrine_adaptation_evaluations")
           .select("*")
           .eq("id", evaluation_id)
+          .eq("organization_id", organization_id)
           .single();
         if (error) throw error;
 
         const [docRes, ctxRes, rulesRes] = await Promise.all([
-          supabase.from("institutional_doctrines").select("*").eq("id", evaluation.doctrine_id).single(),
-          supabase.from("doctrine_context_profiles").select("*").eq("id", evaluation.context_profile_id).single(),
-          supabase.from("doctrine_adaptation_rules").select("*").eq("doctrine_id", evaluation.doctrine_id).eq("context_profile_id", evaluation.context_profile_id).eq("active", true),
+          supabase.from("institutional_doctrines").select("*").eq("id", evaluation.doctrine_id).eq("organization_id", organization_id).single(),
+          supabase.from("doctrine_context_profiles").select("*").eq("id", evaluation.context_profile_id).eq("organization_id", organization_id).single(),
+          supabase.from("doctrine_adaptation_rules").select("*").eq("organization_id", organization_id).eq("doctrine_id", evaluation.doctrine_id).eq("context_profile_id", evaluation.context_profile_id).eq("active", true),
         ]);
 
         return new Response(JSON.stringify({

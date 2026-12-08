@@ -1,26 +1,46 @@
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
-import { authenticate, AuthContext } from "../_shared/auth.ts";
+import { authenticateWithRateLimit, requireInitiativeMembership, AuthContext } from "../_shared/auth.ts";
+import { enforceUsageLimits } from "../_shared/usage-limit-enforcer.ts";
 import { callAI } from "../_shared/ai-client.ts";
 
 Deno.serve(async (req) => {
   const cors = handleCors(req);
   if (cors) return cors;
 
-  const auth = await authenticate(req);
+  const auth = await authenticateWithRateLimit(req, "autonomous-ui-generator");
   if (auth instanceof Response) return auth;
   const { user, serviceClient } = auth as AuthContext;
 
   try {
     const { initiativeId } = await req.json();
-    if (!initiativeId) return errorResponse("initiativeId required", 400);
+    if (!initiativeId) return errorResponse("initiativeId required", 400, req);
 
-    // 1. Load initiative
-    const { data: initiative, error: initErr } = await serviceClient
-      .from("initiatives")
-      .select("id, title, description, organization_id")
-      .eq("id", initiativeId)
-      .single();
-    if (initErr || !initiative) return errorResponse("Initiative not found", 404);
+    // 1. Verify membership, RBAC & load initiative
+    const membership = await requireInitiativeMembership(serviceClient, user.id, initiativeId, {
+      allowedRoles: ["owner", "admin", "editor"],
+      req,
+    });
+    if (membership instanceof Response) return membership;
+    const initiative = membership.initiative as any;
+
+    try {
+      const usageCheck = await enforceUsageLimits(serviceClient, membership.organizationId, "autonomous-ui-generator");
+      if (!usageCheck.allowed) {
+        return jsonResponse(
+          {
+            error: usageCheck.reason || "Usage limit exceeded",
+            error_code: usageCheck.error_code,
+            current: usageCheck.current,
+            limits: usageCheck.limits,
+          },
+          402,
+          req
+        );
+      }
+    } catch (usageErr) {
+      console.error("[autonomous-ui-generator] Usage limit check failed (fail-closed):", usageErr);
+      return errorResponse("Unable to verify usage limits. Please retry shortly.", 503, req);
+    }
 
     // 2. Update status
     await serviceClient

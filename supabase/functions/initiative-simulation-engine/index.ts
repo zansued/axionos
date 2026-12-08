@@ -1,10 +1,9 @@
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
-import { authenticateWithRateLimit } from "../_shared/auth.ts";
+import { authenticateWithRateLimit, requireInitiativeMembership, requireOrgMembership } from "../_shared/auth.ts";
 import { callAI } from "../_shared/ai-client.ts";
 import { INITIATIVE_SIMULATION_SYSTEM_PROMPT, buildSimulationPrompt } from "../_shared/prompts/initiative-simulation.prompt.ts";
 import { validateSimulationReport } from "../_shared/contracts/initiative-simulation.schema.ts";
 import type { InitiativeSimulation } from "../_shared/contracts/initiative-simulation.schema.ts";
-import { createClient } from "npm:@supabase/supabase-js@2";
 
 Deno.serve(async (req) => {
   const corsResp = handleCors(req);
@@ -12,13 +11,29 @@ Deno.serve(async (req) => {
 
   const auth = await authenticateWithRateLimit(req, "initiative-simulation-engine");
   if (auth instanceof Response) return auth;
+  const { user, serviceClient } = auth;
 
   try {
-    const { initiative_id, initiative_brief } = await req.json();
+    const { initiative_id, initiative_brief, organization_id } = await req.json();
 
-    if (!initiative_id) return errorResponse("initiative_id is required", 400);
     if (!initiative_brief || typeof initiative_brief !== "object") {
-      return errorResponse("initiative_brief is required", 400);
+      return errorResponse("initiative_brief is required", 400, req);
+    }
+
+    const isPreview = !initiative_id || initiative_id === "preview";
+    const effectiveInitiativeId = isPreview ? "preview" : initiative_id;
+
+    if (isPreview) {
+      if (organization_id !== undefined && organization_id !== null && organization_id !== "") {
+        const denied = await requireOrgMembership(serviceClient, user.id, organization_id, { req });
+        if (denied) return denied;
+      }
+    } else {
+      const membership = await requireInitiativeMembership(serviceClient, user.id, initiative_id, {
+        allowedRoles: ["owner", "admin", "editor"],
+        req,
+      });
+      if (membership instanceof Response) return membership;
     }
 
     // Run AI simulation
@@ -33,7 +48,7 @@ Deno.serve(async (req) => {
       false, // usePro — keep lightweight
       "initiative-simulation",
       undefined,
-      initiative_id,
+      isPreview ? undefined : initiative_id,
       false,
     );
 
@@ -60,7 +75,7 @@ Deno.serve(async (req) => {
     }
 
     // Inject initiative_id (not part of AI output)
-    (rawReport as Record<string, unknown>).initiative_id = initiative_id;
+    (rawReport as Record<string, unknown>).initiative_id = effectiveInitiativeId;
 
     // Validate
     const validation = validateSimulationReport(rawReport);
@@ -68,39 +83,36 @@ Deno.serve(async (req) => {
 
     if (!validation.success) {
       console.warn("[simulation] Validation failed, applying defaults:", validation.error);
-      const patched = applyDefaults(rawReport as Record<string, unknown>, initiative_id);
+      const patched = applyDefaults(rawReport as Record<string, unknown>, effectiveInitiativeId);
       const retry = validateSimulationReport(patched);
       if (!retry.success) {
-        return errorResponse(`Simulation validation failed: ${retry.error}`, 422);
+        return errorResponse(`Simulation validation failed: ${retry.error}`, 422, req);
       }
       simulation = retry.data;
     } else {
       simulation = validation.data;
     }
 
-    // Persist simulation report to initiative
-    const serviceClient = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
-    );
+    // Persist simulation report to initiative (skip during pre-creation preview)
+    if (!isPreview) {
+      const { error: updateError } = await serviceClient
+        .from("initiatives")
+        .update({
+          simulation_report: simulation,
+          pipeline_recommendation: simulation.pipeline_recommendation,
+          risk_flags: simulation.risk_flags,
+          estimated_cost_min: simulation.estimated_cost_range.min_usd,
+          estimated_cost_max: simulation.estimated_cost_range.max_usd,
+          estimated_time_min: simulation.estimated_time_minutes.min,
+          estimated_time_max: simulation.estimated_time_minutes.max,
+          recommended_generation_depth: simulation.recommended_generation_depth,
+        })
+        .eq("id", initiative_id);
 
-    const { error: updateError } = await serviceClient
-      .from("initiatives")
-      .update({
-        simulation_report: simulation,
-        pipeline_recommendation: simulation.pipeline_recommendation,
-        risk_flags: simulation.risk_flags,
-        estimated_cost_min: simulation.estimated_cost_range.min_usd,
-        estimated_cost_max: simulation.estimated_cost_range.max_usd,
-        estimated_time_min: simulation.estimated_time_minutes.min,
-        estimated_time_max: simulation.estimated_time_minutes.max,
-        recommended_generation_depth: simulation.recommended_generation_depth,
-      })
-      .eq("id", initiative_id);
-
-    if (updateError) {
-      console.error("[simulation] Update error:", updateError);
-      // Non-fatal — still return simulation report
+      if (updateError) {
+        console.error("[simulation] Update error:", updateError);
+        // Non-fatal — still return simulation report
+      }
     }
 
     return jsonResponse({

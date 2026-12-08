@@ -2,6 +2,7 @@
 // Orchestrates: Vision Agent → Market Analyst → Requirements Agent → Product Architect
 import { bootstrapPipeline } from "../_shared/pipeline-bootstrap.ts";
 import { jsonResponse, errorResponse } from "../_shared/cors.ts";
+import { assertSafeExternalUrl } from "../_shared/url-safety.ts";
 import { callAI } from "../_shared/ai-client.ts";
 import { pipelineLog, updateInitiative, createJob, completeJob, failJob } from "../_shared/pipeline-helpers.ts";
 import { generateBrainContext, upsertNode, addEdge, recordDecision } from "../_shared/brain-helpers.ts";
@@ -37,15 +38,19 @@ async function scrapeReference(url: string): Promise<string> {
   if (!apiKey) return "";
 
   try {
+    const safeUrl = assertSafeExternalUrl(url).toString();
     const resp = await fetch(`${baseUrl}/v1/scrape`, {
       method: "POST",
       headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ url, formats: ["markdown"], onlyMainContent: true }),
+      body: JSON.stringify({ url: safeUrl, formats: ["markdown"], onlyMainContent: true }),
     });
     if (!resp.ok) return "";
     const data = await resp.json();
     return (data?.data?.markdown || data?.markdown || "").slice(0, 8000);
-  } catch { return ""; }
+  } catch (err) {
+    console.warn("scrapeReference skipped/failed:", err instanceof Error ? err.message : String(err));
+    return "";
+  }
 }
 
 Deno.serve(async (req) => {
@@ -382,10 +387,10 @@ Crie o PRD e arquitetura de produto:
       total_tokens: totalTokens,
       total_cost_usd: totalCost,
       job_id: jobId,
-    });
+    }, 200, req);
   } catch (e) {
     if (jobId) await failJob(ctx, jobId, e instanceof Error ? e.message : "Unknown error");
     await updateInitiative(ctx, { stage_status: "draft" });
-    return errorResponse(e instanceof Error ? e.message : "Unknown error");
+    return errorResponse(e instanceof Error ? e.message : "Unknown error", 500, req);
   }
 });

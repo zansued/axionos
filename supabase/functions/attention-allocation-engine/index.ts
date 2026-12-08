@@ -1,4 +1,4 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -10,11 +10,11 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS")
     return new Response(null, { headers: corsHeaders });
 
+  const auth = await authenticateWithRateLimit(req, "attention-allocation-engine");
+  if (auth instanceof Response) return auth;
+
   try {
-    const supabase = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!
-    );
+    const supabase = auth.serviceClient;
 
     const body = await req.json();
     const { action, organization_id, ...params } = body;
@@ -24,6 +24,9 @@ Deno.serve(async (req) => {
         status: 400,
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
+
+    const denied = await requireOrgMembership(supabase, auth.user.id, organization_id, { req });
+    if (denied) return denied;
 
     switch (action) {
       case "compute_attention_map":
@@ -190,7 +193,8 @@ async function computeAttentionMap(supabase: any, orgId: string, params: any) {
           signal_sources: s.sources,
           updated_at: new Date().toISOString(),
         })
-        .eq("allocation_id", existing.allocation_id);
+        .eq("allocation_id", existing.allocation_id)
+        .eq("organization_id", orgId);
     } else {
       await supabase.from("attention_allocation_map").insert({
         organization_id: orgId,

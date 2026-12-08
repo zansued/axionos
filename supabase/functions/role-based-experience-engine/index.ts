@@ -1,6 +1,6 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { corsHeaders } from "../_shared/cors.ts";
-import { authenticate } from "../_shared/auth.ts";
+import { authenticate, requireOrgMembership } from "../_shared/auth.ts";
 import { deriveRoleFromOrgRole, getRoleModel, CANONICAL_ROLES, RoleName } from "../_shared/role-based-experience/role-experience-model-manager.ts";
 import { getNavigationForRole, getObservabilityTabsForRole } from "../_shared/role-based-experience/role-navigation-orchestrator.ts";
 import { getPermissionsForRole } from "../_shared/role-based-experience/role-surface-permission-engine.ts";
@@ -22,6 +22,9 @@ Deno.serve(async (req: Request) => {
     if (!organization_id) {
       return new Response(JSON.stringify({ error: "organization_id required" }), { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } });
     }
+
+    const denied = await requireOrgMembership(serviceClient, user.id, organization_id, { req });
+    if (denied) return denied;
 
     const json = (data: unknown) => new Response(JSON.stringify(data), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
 

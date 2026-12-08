@@ -26,12 +26,13 @@ interface GitConnection {
   repo_owner: string;
   repo_name: string;
   default_branch: string;
+  has_token?: boolean;
   status: string;
   provider: string;
   created_at: string;
 }
 
-async function callGitHubProxy(action: string, params: Record<string, any>, token: string) {
+async function callGitHubProxy(action: string, params: Record<string, any>, token?: string) {
   const session = (await supabase.auth.getSession()).data.session;
   if (!session) throw new Error("Not authenticated");
 
@@ -41,9 +42,14 @@ async function callGitHubProxy(action: string, params: Record<string, any>, toke
       method: "POST",
       headers: {
         "Content-Type": "application/json",
+        apikey: import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY,
         Authorization: `Bearer ${session.access_token}`,
       },
-      body: JSON.stringify({ action, github_token: token, ...params }),
+      body: JSON.stringify({
+        action,
+        ...(token ? { github_token: token } : {}),
+        ...params,
+      }),
     }
   );
   const data = await resp.json();
@@ -80,16 +86,16 @@ export function WorkspaceGit() {
   const [prBody, setPrBody] = useState("");
 
   const { data: connections = [], isLoading: loadingConns } = useQuery({
-    queryKey: ["git-connections", currentWorkspace?.id],
+    queryKey: ["git-connections-ws", currentWorkspace?.id],
     enabled: !!currentWorkspace,
     queryFn: async () => {
-      const { data, error } = await supabase
-        .from("git_connections")
-        .select("*")
+      const { data, error } = await (supabase as any)
+        .from("git_connections_safe")
+        .select("id, repo_owner, repo_name, default_branch, has_token, status, provider, created_at")
         .eq("workspace_id", currentWorkspace!.id)
         .order("created_at");
       if (error) throw error;
-      return data as GitConnection[];
+      return (data || []) as GitConnection[];
     },
   });
 
@@ -111,12 +117,14 @@ export function WorkspaceGit() {
         repo_owner: repoOwner,
         repo_name: repoName,
         default_branch: repoInfo.default_branch || "main",
+        github_token: ghToken.trim() || null,
         connected_by: user.id,
       });
       if (error) throw error;
 
       toast({ title: "Repositório conectado!", description: `${repoOwner}/${repoName}` });
       queryClient.invalidateQueries({ queryKey: ["git-connections"] });
+      queryClient.invalidateQueries({ queryKey: ["git-connections-ws"] });
       setConnectOpen(false);
       setRepoOwner("");
       setRepoName("");
@@ -128,14 +136,15 @@ export function WorkspaceGit() {
   }, [ghToken, repoOwner, repoName, currentWorkspace, currentOrg, user, toast, queryClient]);
 
   const loadBranches = useCallback(async (conn: GitConnection) => {
-    if (!ghToken) {
+    if (!ghToken && !conn.has_token) {
       toast({ variant: "destructive", title: "Informe o GitHub Token" });
       return;
     }
     try {
       const data = await callGitHubProxy("list_branches", {
+        connection_id: conn.id,
         owner: conn.repo_owner, repo: conn.repo_name,
-      }, ghToken);
+      }, ghToken || undefined);
       setBranches(data);
       setSelectedConn(conn);
     } catch (e: any) {
@@ -144,14 +153,15 @@ export function WorkspaceGit() {
   }, [ghToken, toast]);
 
   const loadPRs = useCallback(async (conn: GitConnection) => {
-    if (!ghToken) {
+    if (!ghToken && !conn.has_token) {
       toast({ variant: "destructive", title: "Informe o GitHub Token" });
       return;
     }
     try {
       const data = await callGitHubProxy("list_prs", {
+        connection_id: conn.id,
         owner: conn.repo_owner, repo: conn.repo_name,
-      }, ghToken);
+      }, ghToken || undefined);
       setPrs(data);
       setSelectedConn(conn);
     } catch (e: any) {
@@ -160,15 +170,16 @@ export function WorkspaceGit() {
   }, [ghToken, toast]);
 
   const createBranch = useCallback(async () => {
-    if (!selectedConn || !ghToken || !newBranch) return;
+    if (!selectedConn || (!ghToken && !selectedConn.has_token) || !newBranch) return;
     setLoading(true);
     try {
       await callGitHubProxy("create_branch", {
+        connection_id: selectedConn.id,
         owner: selectedConn.repo_owner,
         repo: selectedConn.repo_name,
         base_branch: baseBranch,
         new_branch: newBranch,
-      }, ghToken);
+      }, ghToken || undefined);
       toast({ title: "Branch criada!", description: newBranch });
       setBranchOpen(false);
       setNewBranch("");
@@ -181,17 +192,18 @@ export function WorkspaceGit() {
   }, [selectedConn, ghToken, newBranch, baseBranch, toast, loadBranches]);
 
   const createPR = useCallback(async () => {
-    if (!selectedConn || !ghToken || !prTitle || !prHead) return;
+    if (!selectedConn || (!ghToken && !selectedConn.has_token) || !prTitle || !prHead) return;
     setLoading(true);
     try {
       const data = await callGitHubProxy("create_pr", {
+        connection_id: selectedConn.id,
         owner: selectedConn.repo_owner,
         repo: selectedConn.repo_name,
         title: prTitle,
         head: prHead,
         base: prBase,
         pr_body: prBody,
-      }, ghToken);
+      }, ghToken || undefined);
       toast({ title: "PR criado!", description: `#${data.number}` });
       setPrOpen(false);
       setPrTitle("");
@@ -213,6 +225,7 @@ export function WorkspaceGit() {
     }
     toast({ title: "Conexão removida" });
     queryClient.invalidateQueries({ queryKey: ["git-connections"] });
+    queryClient.invalidateQueries({ queryKey: ["git-connections-ws"] });
   }, [toast, queryClient]);
 
   return (

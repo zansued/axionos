@@ -1,4 +1,5 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
+import { requireCronOrServiceRole } from "../_shared/auth.ts";
 
 /**
  * Canon Scheduled Pipeline — Cron-safe edge function
@@ -7,42 +8,18 @@ import { createClient } from "npm:@supabase/supabase-js@2";
  * 1. Ingest all active sources for each organization
  * 2. Review and promote new candidates via canon-review-engine
  * 
- * Authentication: Uses a shared CRON_SECRET header instead of user JWT.
+ * Authentication: Uses a shared CRON_SECRET header or service_role Bearer token.
  * This function operates with service-role privileges.
  */
 
-const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers":
-    "authorization, x-client-info, apikey, content-type",
-};
-
 Deno.serve(async (req) => {
-  if (req.method === "OPTIONS") {
-    return new Response(null, { headers: corsHeaders });
-  }
+  const cors = handleCors(req);
+  if (cors) return cors;
 
   try {
-    // Validate: accept either CRON_SECRET header or Authorization with anon/service key
-    const cronSecret = req.headers.get("x-cron-secret");
-    const expectedSecret = Deno.env.get("CRON_SECRET");
-    const authHeader = req.headers.get("Authorization") || "";
-    const anonKey = Deno.env.get("SUPABASE_ANON_KEY") || "";
-    const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
-
-    const isValidCronSecret = expectedSecret && cronSecret === expectedSecret;
-    const isValidAuth = authHeader === `Bearer ${anonKey}` || authHeader === `Bearer ${serviceKey}`;
-
-    if (!isValidCronSecret && !isValidAuth) {
-      return new Response(
-        JSON.stringify({ error: "Unauthorized" }),
-        { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-      );
-    }
-
-    const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-    const svcKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-    const sb = createClient(supabaseUrl, svcKey);
+    const auth = requireCronOrServiceRole(req);
+    if (auth instanceof Response) return auth;
+    const sb = auth.serviceClient;
 
     const FIRECRAWL_URL = Deno.env.get("FIRECRAWL_SELF_HOSTED_URL") || "https://api.firecrawl.dev";
     const FIRECRAWL_API_KEY = Deno.env.get("FIRECRAWL_SELF_HOSTED_KEY") || Deno.env.get("FIRECRAWL_API_KEY");
@@ -50,10 +27,7 @@ Deno.serve(async (req) => {
 
     if (!FIRECRAWL_API_KEY || !LOVABLE_API_KEY) {
       console.error("Missing required API keys for scheduled pipeline");
-      return new Response(
-        JSON.stringify({ error: "Missing API keys", firecrawl: !!FIRECRAWL_API_KEY, lovable: !!LOVABLE_API_KEY }),
-        { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-      );
+      return errorResponse("Server configuration error", 500, req);
     }
 
     // Find all organizations with active canon sources
@@ -580,16 +554,10 @@ Deno.serve(async (req) => {
 
     console.log(`[cron] Pipeline complete:`, JSON.stringify(summary));
 
-    return new Response(
-      JSON.stringify({ success: true, orgs_processed: uniqueOrgIds.length, summary }),
-      { headers: { ...corsHeaders, "Content-Type": "application/json" } }
-    );
+    return jsonResponse({ success: true, orgs_processed: uniqueOrgIds.length, summary }, 200, req);
   } catch (err: any) {
     console.error("[cron] Fatal error:", err.message);
-    return new Response(
-      JSON.stringify({ error: err.message }),
-      { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-    );
+    return errorResponse("Internal error", 500, req);
   }
 });
 

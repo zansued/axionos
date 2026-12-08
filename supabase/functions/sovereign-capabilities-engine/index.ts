@@ -1,4 +1,4 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -9,15 +9,17 @@ const corsHeaders = {
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
+  const auth = await authenticateWithRateLimit(req, "sovereign-capabilities-engine");
+  if (auth instanceof Response) return auth;
+
   try {
-    const authHeader = req.headers.get("Authorization") ?? "";
-    const supabase = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
-    );
+    const supabase = auth.serviceClient;
 
     const { action, organizationId } = await req.json();
     if (!organizationId) throw new Error("organizationId is required");
+
+    const denied = await requireOrgMembership(supabase, auth.user.id, organizationId, { req });
+    if (denied) return denied;
 
     let result: any;
 

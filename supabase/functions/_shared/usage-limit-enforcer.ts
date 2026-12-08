@@ -69,12 +69,23 @@ export async function enforceUsageLimits(
     .eq("organization_id", organizationId)
     .maybeSingle();
 
-  // If no billing account, use Starter defaults
+  // Reject suspended/canceled billing accounts explicitly
+  if (billing && ["canceled", "unpaid"].includes(String(billing.billing_status || "").toLowerCase())) {
+    return {
+      allowed: false,
+      reason: `Assinatura inativa (${billing.billing_status}). Regularize seu plano para continuar.`,
+      error_code: "SUBSCRIPTION_INACTIVE",
+      current: { initiatives: 0, tokens: 0, deployments: 0, parallel_runs: 0 },
+      limits: { max_initiatives: 0, max_tokens: 0, max_deployments: 0, max_parallel_runs: 0 },
+    };
+  }
+
+  // If no billing account, apply conservative Free/Trial defaults (below paid Starter plan)
   const plan = billing?.product_plans ?? {
-    max_initiatives_per_month: 20,
-    max_tokens_per_month: 10000000,
-    max_deployments_per_month: 10,
-    max_parallel_runs: 8,
+    max_initiatives_per_month: 5,
+    max_tokens_per_month: 500000,
+    max_deployments_per_month: 3,
+    max_parallel_runs: 2,
   };
 
   const limits = {

@@ -11,7 +11,7 @@
  *   low      → 48h
  */
 
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { requireCronOrServiceRole } from "../_shared/auth.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -24,11 +24,11 @@ Deno.serve(async (req) => {
     return new Response(null, { headers: corsHeaders });
   }
 
+  const auth = requireCronOrServiceRole(req);
+  if (auth instanceof Response) return auth;
+
   try {
-    const supabase = createClient(
-      Deno.env.get("SUPABASE_URL") ?? "",
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "",
-    );
+    const supabase = auth.serviceClient;
 
     const now = new Date().toISOString();
 

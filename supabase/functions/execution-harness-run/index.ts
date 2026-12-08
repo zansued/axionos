@@ -1,4 +1,4 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -10,10 +10,11 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS")
     return new Response(null, { headers: corsHeaders });
 
+  const auth = await authenticateWithRateLimit(req, "execution-harness-run");
+  if (auth instanceof Response) return auth;
+
   try {
-    const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-    const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-    const sb = createClient(supabaseUrl, serviceKey);
+    const sb = auth.serviceClient;
 
     const body = await req.json();
     const { action, organization_id, ...params } = body;
@@ -23,6 +24,9 @@ Deno.serve(async (req) => {
         status: 400,
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
+
+    const denied = await requireOrgMembership(sb, auth.user.id, organization_id, { req });
+    if (denied) return denied;
 
     // ── Record a new harness run ──
     if (action === "record_run") {

@@ -1,4 +1,4 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -10,13 +10,16 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS")
     return new Response(null, { headers: corsHeaders });
 
+  const auth = await authenticateWithRateLimit(req, "system-health-engine");
+  if (auth instanceof Response) return auth;
+
   try {
-    const supabase = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!
-    );
+    const supabase = auth.serviceClient;
 
     const { action, organization_id } = await req.json();
+
+    const denied = await requireOrgMembership(supabase, auth.user.id, organization_id, { req });
+    if (denied) return denied;
 
     switch (action) {
       case "evaluate_system_health":

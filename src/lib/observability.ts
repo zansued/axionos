@@ -4,6 +4,8 @@
  * Designed to be extensible (Sentry-compatible shape) without external deps.
  */
 
+import { supabase } from "@/integrations/supabase/client";
+
 // ── Types ────────────────────────────────────────────────────────────────────
 
 export type ErrorSeverity = "info" | "warning" | "error" | "fatal";
@@ -110,12 +112,22 @@ export function reportError(
 
 async function sendReport(report: ErrorReport): Promise<void> {
   try {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      apikey: ANON_KEY,
+    };
+    try {
+      const { data } = await supabase.auth.getSession();
+      if (data?.session?.access_token) {
+        headers.Authorization = `Bearer ${data.session.access_token}`;
+      }
+    } catch {
+      // Unauthenticated/pre-login errors are sent anonymously (server strips user_id/org_id)
+    }
+
     await fetch(REPORT_ENDPOINT, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        apikey: ANON_KEY,
-      },
+      headers,
       body: JSON.stringify(report),
       keepalive: true, // survives page unload
     });

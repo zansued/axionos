@@ -1,5 +1,5 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
-import { corsHeaders } from "../_shared/cors.ts";
+import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 
 /**
  * Strategy Performance Engine — Sprint 12 Learning Agents v1
@@ -8,15 +8,17 @@ import { corsHeaders } from "../_shared/cors.ts";
  * repair_routing_log, error_patterns, and prevention_events.
  */
 Deno.serve(async (req) => {
-  if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
+  const cors = handleCors(req);
+  if (cors) return cors;
 
   try {
-    const auth = req.headers.get("Authorization");
-    if (!auth) return new Response(JSON.stringify({ error: "No authorization" }), { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    const auth = await authenticateWithRateLimit(req, "strategy-performance-engine");
+    if (auth instanceof Response) return auth;
+    const { user, serviceClient: sc } = auth;
 
-    const sc = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
     const { organization_id, time_window_days = 30 } = await req.json();
-    if (!organization_id) return new Response(JSON.stringify({ error: "organization_id required" }), { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    const denied = await requireOrgMembership(sc, user.id, organization_id, { req });
+    if (denied) return denied;
 
     const since = new Date(Date.now() - time_window_days * 86400000).toISOString();
 
@@ -93,11 +95,9 @@ Deno.serve(async (req) => {
       metadata: { component: "repair", metrics_count: created },
     });
 
-    return new Response(JSON.stringify({ metrics_created: created, strategies_analyzed: agg.size }), {
-      headers: { ...corsHeaders, "Content-Type": "application/json" },
-    });
+    return jsonResponse({ metrics_created: created, strategies_analyzed: agg.size }, 200, req);
   } catch (e: any) {
     console.error("Strategy performance engine error:", e);
-    return new Response(JSON.stringify({ error: e.message }), { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    return errorResponse(e.message || "Unknown error", 500, req);
   }
 });

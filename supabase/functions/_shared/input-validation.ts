@@ -191,11 +191,34 @@ export function validationErrorResponse(errors: ValidationError[], req?: Request
  */
 export async function parseAndValidateBody(
   req: Request,
-  schema: Schema
+  schema: Schema,
+  maxBytes = 512_000
 ): Promise<ValidationResult & { response?: Response }> {
+  const contentLengthHeader = req.headers.get("content-length");
+  if (contentLengthHeader) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      return {
+        valid: false,
+        errors: [{ field: "_body", message: `Payload exceeds maximum size (${maxBytes} bytes)` }],
+        data: null,
+        response: jsonResponse({ error: "Payload too large" }, 413, req),
+      };
+    }
+  }
+
   let body: Record<string, unknown>;
   try {
-    body = await req.json();
+    const raw = await req.text();
+    if (new TextEncoder().encode(raw).length > maxBytes) {
+      return {
+        valid: false,
+        errors: [{ field: "_body", message: `Payload exceeds maximum size (${maxBytes} bytes)` }],
+        data: null,
+        response: jsonResponse({ error: "Payload too large" }, 413, req),
+      };
+    }
+    body = JSON.parse(raw);
   } catch {
     return {
       valid: false,
@@ -222,8 +245,8 @@ export async function parseAndValidateBody(
     };
   }
 
-  // Pass through un-schema'd fields for backward compat
-  return { ...result, data: { ...body, ...result.data } };
+  // Return strictly validated schema fields only (prevents mass assignment)
+  return { ...result, data: result.data };
 }
 
 // ─── Common Shared Enums ───

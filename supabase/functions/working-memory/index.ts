@@ -1,4 +1,4 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -10,13 +10,16 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS")
     return new Response(null, { headers: corsHeaders });
 
+  const auth = await authenticateWithRateLimit(req, "working-memory");
+  if (auth instanceof Response) return auth;
+
   try {
-    const supabase = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!
-    );
+    const supabase = auth.serviceClient;
 
     const { action, ...params } = await req.json();
+
+    const denied = await requireOrgMembership(supabase, auth.user.id, params.organization_id, { req });
+    if (denied) return denied;
 
     switch (action) {
       case "create_context": return await createContext(supabase, params);
@@ -83,6 +86,7 @@ async function proposeTransition(sb: any, p: any) {
     .from("agent_working_memory_contexts")
     .select("current_task_state")
     .eq("id", p.context_id)
+    .eq("organization_id", p.organization_id)
     .single();
   if (!ctx) return json({ error: "Context not found" }, 404);
 
@@ -108,6 +112,7 @@ async function resolveTransition(sb: any, p: any, status: string) {
     .from("agent_task_state_transitions")
     .select("*")
     .eq("id", p.transition_id)
+    .eq("organization_id", p.organization_id)
     .single();
   if (fetchErr || !t) return json({ error: "Transition not found" }, 404);
 
@@ -119,7 +124,8 @@ async function resolveTransition(sb: any, p: any, status: string) {
       resolution_reason: p.resolution_reason || "",
       resolved_at: new Date().toISOString(),
     })
-    .eq("id", p.transition_id);
+    .eq("id", p.transition_id)
+    .eq("organization_id", p.organization_id);
   if (error) return json({ error: error.message }, 400);
 
   // If accepted, update the context state
@@ -127,7 +133,8 @@ async function resolveTransition(sb: any, p: any, status: string) {
     await sb
       .from("agent_working_memory_contexts")
       .update({ current_task_state: t.to_state, updated_at: new Date().toISOString() })
-      .eq("id", t.context_id);
+      .eq("id", t.context_id)
+      .eq("organization_id", p.organization_id);
   }
 
   // If escalated, mark context
@@ -139,7 +146,8 @@ async function resolveTransition(sb: any, p: any, status: string) {
         escalation_reason: p.resolution_reason || "State transition escalated",
         updated_at: new Date().toISOString(),
       })
-      .eq("id", t.context_id);
+      .eq("id", t.context_id)
+      .eq("organization_id", p.organization_id);
   }
 
   return json({ status });
@@ -178,10 +186,10 @@ async function listContexts(sb: any, p: any) {
 
 async function contextDetail(sb: any, p: any) {
   const [ctxRes, entRes, trRes, cpRes] = await Promise.all([
-    sb.from("agent_working_memory_contexts").select("*").eq("id", p.context_id).single(),
-    sb.from("agent_working_memory_entries").select("*").eq("context_id", p.context_id).order("created_at"),
-    sb.from("agent_task_state_transitions").select("*").eq("context_id", p.context_id).order("created_at"),
-    sb.from("agent_coordination_checkpoints").select("*").eq("context_id", p.context_id).order("created_at"),
+    sb.from("agent_working_memory_contexts").select("*").eq("id", p.context_id).eq("organization_id", p.organization_id).single(),
+    sb.from("agent_working_memory_entries").select("*").eq("context_id", p.context_id).eq("organization_id", p.organization_id).order("created_at"),
+    sb.from("agent_task_state_transitions").select("*").eq("context_id", p.context_id).eq("organization_id", p.organization_id).order("created_at"),
+    sb.from("agent_coordination_checkpoints").select("*").eq("context_id", p.context_id).eq("organization_id", p.organization_id).order("created_at"),
   ]);
   return json({
     context: ctxRes.data,

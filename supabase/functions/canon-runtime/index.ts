@@ -1,4 +1,4 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 import { buildRetrievalFilters, defaultRetrievalQuery } from "../_shared/canon-runtime/canon-runtime-retriever.ts";
 import { buildCanonContext } from "../_shared/canon-runtime/canon-context-builder.ts";
 import { rankEntries } from "../_shared/canon-runtime/canon-applicability-ranker.ts";
@@ -16,12 +16,15 @@ const json = (data: unknown, status = 200) =>
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
+  const auth = await authenticateWithRateLimit(req, "canon-runtime");
+  if (auth instanceof Response) return auth;
+
   try {
-    const supabase = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!
-    );
+    const supabase = auth.serviceClient;
     const { action, organization_id, payload } = await req.json();
+
+    const denied = await requireOrgMembership(supabase, auth.user.id, organization_id, { req });
+    if (denied) return denied;
 
     switch (action) {
       // ── Start Retrieval Session ──
@@ -112,7 +115,7 @@ Deno.serve(async (req) => {
           // Update session
           await supabase.from("canon_retrieval_sessions").update({
             entries_retrieved: ranked.length,
-          }).eq("id", payload.session_id);
+          }).eq("id", payload.session_id).eq("organization_id", organization_id);
         }
 
         return json({ entries: ranked, total: ranked.length });
@@ -135,11 +138,11 @@ Deno.serve(async (req) => {
 
         // Update session applied count
         if (payload.session_id) {
-          const { data: session } = await supabase.from("canon_retrieval_sessions").select("entries_applied").eq("id", payload.session_id).single();
+          const { data: session } = await supabase.from("canon_retrieval_sessions").select("entries_applied").eq("id", payload.session_id).eq("organization_id", organization_id).single();
           if (session) {
             await supabase.from("canon_retrieval_sessions").update({
               entries_applied: (session.entries_applied || 0) + 1,
-            }).eq("id", payload.session_id);
+            }).eq("id", payload.session_id).eq("organization_id", organization_id);
           }
         }
 
@@ -152,7 +155,7 @@ Deno.serve(async (req) => {
           session_status: "completed",
           completed_at: new Date().toISOString(),
           duration_ms: payload.duration_ms,
-        }).eq("id", payload.session_id);
+        }).eq("id", payload.session_id).eq("organization_id", organization_id);
         if (error) throw error;
         return json({ success: true });
       }
@@ -203,7 +206,7 @@ Deno.serve(async (req) => {
       case "explain": {
         const info = explainCanonRuntime();
         if (payload?.session_id) {
-          const { data: session } = await supabase.from("canon_retrieval_sessions").select("*").eq("id", payload.session_id).single();
+          const { data: session } = await supabase.from("canon_retrieval_sessions").select("*").eq("id", payload.session_id).eq("organization_id", organization_id).single();
           if (session) {
             const narrative = explainRetrievalSession(session.entries_retrieved, session.entries_applied, session.session_status);
             return json({ ...info, narrative });

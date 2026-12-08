@@ -16,7 +16,9 @@ import { sanitizePackageJson, DETERMINISTIC_FILES } from "../_shared/code-saniti
  */
 
 Deno.serve(async (req) => {
-  const result = await bootstrapPipeline(req, "pipeline-runtime-validation");
+  const result = await bootstrapPipeline(req, "pipeline-runtime-validation", {
+    allowedRoles: ["owner", "admin", "editor"],
+  });
   if (result instanceof Response) return result;
   const { initiative, ctx, serviceClient, body, apiKey, user } = result;
 

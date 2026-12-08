@@ -4,7 +4,9 @@ import { callAI } from "../_shared/ai-client.ts";
 import { pipelineLog, createJob, completeJob, failJob } from "../_shared/pipeline-helpers.ts";
 
 Deno.serve(async (req) => {
-  const result = await bootstrapPipeline(req, "pipeline-fast-modify");
+  const result = await bootstrapPipeline(req, "pipeline-fast-modify", {
+    allowedRoles: ["owner", "admin", "editor"],
+  });
   if (result instanceof Response) return result;
   const { initiative, ctx, serviceClient, body, apiKey } = result;
 

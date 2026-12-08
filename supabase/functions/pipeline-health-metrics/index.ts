@@ -4,24 +4,28 @@
  * Supports: summary stats, failure timeline, error category breakdown.
  */
 
-import { createClient } from "npm:@supabase/supabase-js@2";
-import { handleCors, corsHeaders, jsonResponse, errorResponse } from "../_shared/cors.ts";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
+import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
 
 Deno.serve(async (req) => {
   const cors = handleCors(req);
   if (cors) return cors;
 
+  const auth = await authenticateWithRateLimit(req, "pipeline-health-metrics");
+  if (auth instanceof Response) return auth;
+
   try {
-    const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-    const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-    const supabase = createClient(supabaseUrl, serviceKey);
+    const supabase = auth.serviceClient;
 
     const url = new URL(req.url);
     const orgId = url.searchParams.get("organization_id");
     const view = url.searchParams.get("view") || "summary";
     const hours = parseInt(url.searchParams.get("hours") || "72", 10);
 
-    if (!orgId) return errorResponse("organization_id required", 400, corsHeaders);
+    if (!orgId) return errorResponse("organization_id required", 400, req);
+
+    const denied = await requireOrgMembership(supabase, auth.user.id, orgId, { req });
+    if (denied) return denied;
 
     const since = new Date(Date.now() - hours * 3600000).toISOString();
 
@@ -34,7 +38,7 @@ Deno.serve(async (req) => {
         .order("created_at", { ascending: false })
         .limit(1000);
 
-      if (error) return errorResponse(error.message, 500, corsHeaders);
+      if (error) return errorResponse(error.message, 500, req);
 
       const total = metrics?.length || 0;
       const succeeded = metrics?.filter(m => m.succeeded).length || 0;
@@ -89,7 +93,7 @@ Deno.serve(async (req) => {
         risk_distribution: riskCounts,
         error_categories: errorCounts,
         timeline,
-      }, corsHeaders);
+      }, 200, req);
     }
 
     if (view === "failures") {
@@ -102,12 +106,12 @@ Deno.serve(async (req) => {
         .order("created_at", { ascending: false })
         .limit(100);
 
-      if (error) return errorResponse(error.message, 500, corsHeaders);
-      return jsonResponse({ failures: failures || [] }, corsHeaders);
+      if (error) return errorResponse(error.message, 500, req);
+      return jsonResponse({ failures: failures || [] }, 200, req);
     }
 
-    return errorResponse("Invalid view. Use: summary, failures", 400, corsHeaders);
+    return errorResponse("Invalid view. Use: summary, failures", 400, req);
   } catch (err) {
-    return errorResponse(err.message || "Internal error", 500, corsHeaders);
+    return errorResponse(err.message || "Internal error", 500, req);
   }
 });

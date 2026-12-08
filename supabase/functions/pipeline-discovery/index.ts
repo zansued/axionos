@@ -1,5 +1,6 @@
 import { bootstrapPipeline } from "../_shared/pipeline-bootstrap.ts";
 import { jsonResponse, errorResponse } from "../_shared/cors.ts";
+import { assertSafeExternalUrl } from "../_shared/url-safety.ts";
 import { callAI } from "../_shared/ai-client.ts";
 import { pipelineLog, updateInitiative, createJob, completeJob, failJob } from "../_shared/pipeline-helpers.ts";
 import { evaluateSecurityRules, PIPELINE_SECURITY_RULES, buildMatcherLogEntry, type MatchInput } from "../_shared/contracts/security-matcher.schema.ts";
@@ -29,7 +30,8 @@ Deno.serve(async (req) => {
 
       if (firecrawlApiKey) {
         try {
-          console.log("Scraping reference URL:", initiative.reference_url, "via", selfHostedUrl ? "self-hosted" : "cloud");
+          const safeReferenceUrl = assertSafeExternalUrl(initiative.reference_url).toString();
+          console.log("Scraping reference URL:", safeReferenceUrl, "via", selfHostedUrl ? "self-hosted" : "cloud");
           const scrapeResp = await fetch(`${firecrawlBaseUrl}/v1/scrape`, {
             method: "POST",
             headers: {
@@ -37,7 +39,7 @@ Deno.serve(async (req) => {
               "Content-Type": "application/json",
             },
             body: JSON.stringify({
-              url: initiative.reference_url,
+              url: safeReferenceUrl,
               formats: ["markdown"],
               onlyMainContent: true,
             }),
@@ -121,10 +123,10 @@ Produza uma análise completa no seguinte formato JSON:
     if (jobId) await completeJob(ctx, jobId, discovery, { model: aiResult.model, costUsd: aiResult.costUsd, durationMs: aiResult.durationMs });
     await pipelineLog(ctx, "pipeline_discovery_complete", "Descoberta inteligente concluída", { tokens: aiResult.tokens, cost_usd: aiResult.costUsd, reference_scraped: !!referenceContent });
 
-    return jsonResponse({ success: true, discovery, tokens: aiResult.tokens, job_id: jobId });
+    return jsonResponse({ success: true, discovery, tokens: aiResult.tokens, job_id: jobId }, 200, req);
   } catch (e) {
     if (jobId) await failJob(ctx, jobId, e instanceof Error ? e.message : "Unknown error");
     await updateInitiative(ctx, { stage_status: "draft" });
-    return errorResponse(e instanceof Error ? e.message : "Unknown error");
+    return errorResponse(e instanceof Error ? e.message : "Unknown error", 500, req);
   }
 });

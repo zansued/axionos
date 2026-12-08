@@ -102,12 +102,12 @@ function PlansSection() {
 
                 <Button
                   className="mt-4 w-full"
-                  variant={isCurrent ? "outline" : "default"}
+                  variant="outline"
                   size="sm"
-                  disabled={isCurrent || selectPlan.isPending}
+                  disabled={isCurrent}
                   onClick={() => selectPlan.mutate(plan.id)}
                 >
-                  {isCurrent ? "Selecionado" : isEnterprise ? "Contatar Vendas" : "Selecionar Plano"}
+                  {isCurrent ? "Plano Atual" : isEnterprise ? "Contatar Vendas" : "Checkout em breve"}
                 </Button>
               </CardContent>
             </Card>
@@ -345,6 +345,9 @@ export default function Billing() {
                   <CardTitle className="font-display text-base flex items-center gap-2">
                     <Settings className="h-4 w-4" /> Configurações de Limites
                   </CardTitle>
+                  <CardDescription className="text-xs">
+                    Somente leitura — os tetos de uso e budget são gerenciados pelo servidor conforme o seu plano ativo.
+                  </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-4">
                   <div className="grid gap-4 md:grid-cols-3">
@@ -356,7 +359,8 @@ export default function Billing() {
                         min={0}
                         step={1}
                         value={budget}
-                        onChange={(e) => setBudget(Number(e.target.value))}
+                        disabled
+                        readOnly
                       />
                     </div>
                     <div className="space-y-2">
@@ -367,21 +371,22 @@ export default function Billing() {
                         min={1}
                         max={100}
                         value={threshold}
-                        onChange={(e) => setThreshold(Number(e.target.value))}
+                        disabled
+                        readOnly
                       />
                     </div>
                     <div className="space-y-2">
                       <Label className="text-xs">Hard Limit</Label>
                       <div className="flex items-center gap-2 pt-1">
-                        <Switch checked={hardLimit} onCheckedChange={setHardLimit} />
+                        <Switch checked={hardLimit} disabled />
                         <span className="text-xs text-muted-foreground">
                           {hardLimit ? "Bloqueia execuções ao atingir budget" : "Apenas alerta"}
                         </span>
                       </div>
                     </div>
                   </div>
-                  <Button onClick={handleSave} disabled={saveLimits.isPending} size="sm">
-                    {saveLimits.isPending ? "Salvando…" : "Salvar Configurações"}
+                  <Button disabled size="sm" variant="outline">
+                    Gerenciado pelo plano
                   </Button>
                 </CardContent>
               </Card>

@@ -1,6 +1,7 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { authenticateWithRateLimit } from "../_shared/auth.ts";
+import { assertSafeExternalUrl } from "../_shared/url-safety.ts";
 import { getAIConfig } from "../_shared/ai-client.ts";
 import { logSecurityAudit, resolveAndValidateOrg } from "../_shared/security-audit.ts";
 import {
@@ -77,6 +78,18 @@ Deno.serve(async (req) => {
           .single();
         if (srcErr || !source) return errorResponse("Source not found in your organization", 404, req);
 
+        // SSRF guard (H5): validate source_url before calling Firecrawl
+        let safeSourceUrl: string;
+        try {
+          safeSourceUrl = assertSafeExternalUrl(source.source_url).toString();
+        } catch (urlErr) {
+          return errorResponse(
+            `Unsafe source URL blocked: ${urlErr instanceof Error ? urlErr.message : "invalid URL"}`,
+            400,
+            req
+          );
+        }
+
         await serviceClient.from("canon_sources").update({
           ingestion_lifecycle_state: "queued",
           updated_at: new Date().toISOString(),
@@ -129,7 +142,7 @@ Deno.serve(async (req) => {
                   "Content-Type": "application/json",
                 },
                 body: JSON.stringify({
-                  url: source.source_url,
+                  url: safeSourceUrl,
                   formats: strategy.formats,
                   onlyMainContent: strategy.onlyMainContent,
                   timeout: strategy.timeout,

@@ -1,5 +1,6 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
-import { handleCors, corsHeaders, jsonResponse, errorResponse } from "../_shared/cors.ts";
+import { handleCors, jsonResponse, errorResponse, notFoundOrForbiddenResponse } from "../_shared/cors.ts";
+import { requireWebhookOrServiceRole } from "../_shared/auth.ts";
+import { isValidUuid } from "../_shared/url-safety.ts";
 import { callAI } from "../_shared/ai-client.ts";
 import { pipelineLog, createJob, completeJob, failJob } from "../_shared/pipeline-helpers.ts";
 import { recordError, getNodeByPath, getNodeDependencies, generateBrainContext } from "../_shared/brain-helpers.ts";
@@ -42,39 +43,36 @@ Deno.serve(async (req) => {
   if (cors) return cors;
 
   try {
-    const authHeader = req.headers.get("Authorization");
-    const webhookSecret = Deno.env.get("SYNKRAIOS_WEBHOOK_SECRET");
-    const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
-
-    if (!webhookSecret) {
-      console.error("Missing SYNKRAIOS_WEBHOOK_SECRET");
-      return errorResponse("Server configuration error", 500);
-    }
-
-    if (webhookSecret && authHeader === `Bearer ${webhookSecret}`) {
-      // OK
-    } else if (authHeader?.startsWith("Bearer ") && serviceRoleKey) {
-      // OK — service role
-    } else {
-      return errorResponse("Unauthorized — invalid webhook secret", 401);
-    }
-
-    const serviceClient = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      serviceRoleKey!
-    );
+    const auth = requireWebhookOrServiceRole(req);
+    if (auth instanceof Response) return auth;
+    const { serviceClient } = auth;
 
     const payload: CIWebhookPayload = await req.json();
 
-    if (!payload.initiative_id || !payload.organization_id) {
-      return errorResponse("initiative_id and organization_id required", 400);
+    if (!isValidUuid(payload.initiative_id)) {
+      return errorResponse("Valid initiative_id is required", 400, req);
+    }
+
+    // Derive and verify organization_id from the initiatives table instead of trusting payload
+    const { data: initiativeRecord } = await serviceClient
+      .from("initiatives")
+      .select("id, organization_id")
+      .eq("id", payload.initiative_id)
+      .maybeSingle();
+    if (!initiativeRecord) {
+      return notFoundOrForbiddenResponse("Initiative", req);
+    }
+
+    const organizationId = initiativeRecord.organization_id as string;
+    if (payload.organization_id && payload.organization_id !== organizationId) {
+      return notFoundOrForbiddenResponse("Initiative", req);
     }
 
     const ctx: PipelineContext = {
       serviceClient,
       userId: "system",
       initiativeId: payload.initiative_id,
-      organizationId: payload.organization_id,
+      organizationId,
     };
 
     const jobId = await createJob(ctx, "ci_validation", {
@@ -97,15 +95,17 @@ Deno.serve(async (req) => {
         status: "success", duration_ms: payload.duration_ms, errors_count: 0,
       }, { costUsd: 0, durationMs: payload.duration_ms });
 
-      return jsonResponse({ success: true, status: "passed", message: "CI validation passed" });
+      return jsonResponse({ success: true, status: "passed", message: "CI validation passed" }, 200, req);
     }
+
+    const errors = Array.isArray(payload.errors) ? payload.errors : [];
 
     // ❌ CI failed — record errors
     await pipelineLog(ctx, "ci_validation_failed",
-      `CI failed: ${payload.errors.length} erros (${payload.duration_ms}ms). Triggering Fix Swarm...`,
-      { errors_count: payload.errors.length, run_id: payload.run_id });
+      `CI failed: ${errors.length} erros (${payload.duration_ms}ms). Triggering Fix Swarm...`,
+      { errors_count: errors.length, run_id: payload.run_id });
 
-    for (const err of payload.errors.slice(0, 30)) {
+    for (const err of errors.slice(0, 30)) {
       await recordError(ctx, err.message, err.category || "typescript", err.file,
         `CI ${err.category} error at ${err.file}:${err.line || "?"}`, `Fix: ${err.message}`);
     }
@@ -113,7 +113,7 @@ Deno.serve(async (req) => {
     // Store errors in initiative for Fix Orchestrator
     await serviceClient.from("initiatives").update({
       execution_progress: {
-        ci_errors: payload.errors.slice(0, 50),
+        ci_errors: errors.slice(0, 50),
         ci_build_log: payload.build_log?.slice(0, 5000),
         ci_status: "failed",
         ci_run_id: payload.run_id,
@@ -123,22 +123,27 @@ Deno.serve(async (req) => {
     }).eq("id", payload.initiative_id);
 
     if (jobId) await completeJob(ctx, jobId, {
-      status: "failure", errors_count: payload.errors.length,
-      errors: payload.errors.slice(0, 30), duration_ms: payload.duration_ms,
+      status: "failure", errors_count: errors.length,
+      errors: errors.slice(0, 30), duration_ms: payload.duration_ms,
     }, { costUsd: 0, durationMs: payload.duration_ms });
 
     // ── Trigger Fix Orchestrator ──
     const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
+    const internalToken =
+      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ||
+      Deno.env.get("AXIONOS_WEBHOOK_SECRET") ||
+      Deno.env.get("SYNKRAIOS_WEBHOOK_SECRET") ||
+      "";
     try {
       const orchResp = await fetch(`${supabaseUrl}/functions/v1/pipeline-fix-orchestrator`, {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${webhookSecret}`,
+          Authorization: `Bearer ${internalToken}`,
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
           initiative_id: payload.initiative_id,
-          organization_id: payload.organization_id,
+          organization_id: organizationId,
           ci_run_id: payload.run_id,
           owner: payload.repo_owner,
           repo: payload.repo_name,
@@ -153,11 +158,11 @@ Deno.serve(async (req) => {
       return jsonResponse({
         success: true,
         status: "failed",
-        errors_count: payload.errors.length,
+        errors_count: errors.length,
         fix_swarm_triggered: true,
         fix_result: orchResult,
         message: "CI errors recorded. Fix Swarm triggered.",
-      });
+      }, 200, req);
     } catch (orchError) {
       console.error("Fix Orchestrator trigger failed:", orchError);
       await pipelineLog(ctx, "fix_swarm_trigger_failed",
@@ -167,13 +172,13 @@ Deno.serve(async (req) => {
       return jsonResponse({
         success: true,
         status: "failed",
-        errors_count: payload.errors.length,
+        errors_count: errors.length,
         fix_swarm_triggered: false,
         message: "CI errors recorded. Fix Swarm trigger failed — manual intervention needed.",
-      });
+      }, 200, req);
     }
   } catch (e) {
     console.error("CI webhook error:", e);
-    return errorResponse(e instanceof Error ? e.message : "Unknown error", 500);
+    return errorResponse(e instanceof Error ? e.message : "Unknown error", 500, req);
   }
 });

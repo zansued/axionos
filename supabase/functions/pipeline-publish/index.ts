@@ -1,5 +1,6 @@
 import { bootstrapPipeline } from "../_shared/pipeline-bootstrap.ts";
-import { jsonResponse, errorResponse } from "../_shared/cors.ts";
+import { jsonResponse, errorResponse, notFoundOrForbiddenResponse } from "../_shared/cors.ts";
+import { isValidUuid } from "../_shared/url-safety.ts";
 import { callAI } from "../_shared/ai-client.ts";
 import { pipelineLog, updateInitiative, createJob, completeJob, failJob } from "../_shared/pipeline-helpers.ts";
 import { sanitizePackageJson, DETERMINISTIC_FILES, detectMissingDependencies, autoFixMissingDependencies, FORBIDDEN_RUNTIME_PACKAGES, findBrokenRelativeImports } from "../_shared/code-sanitizers.ts";
@@ -20,18 +21,38 @@ import { atomicGitHubPush } from "../_shared/publish-github.ts";
  */
 
 Deno.serve(async (req) => {
-  const result = await bootstrapPipeline(req, "pipeline-publish");
+  const result = await bootstrapPipeline(req, "pipeline-publish", {
+    allowedRoles: ["owner", "admin", "editor"],
+  });
   if (result instanceof Response) return result;
   const { initiative, ctx, serviceClient, body, apiKey, user } = result;
 
-  let { github_token, owner, repo, base_branch } = body;
+  const { connection_id, github_token, owner, repo, base_branch } = body;
   let resolvedGithubToken = github_token;
   let resolvedOwner = owner;
   let resolvedRepo = repo;
   let resolvedBaseBranch = base_branch || "main";
 
-  // Fallback to active Git connection
-  if (!resolvedGithubToken || !resolvedOwner) {
+  // Prefer explicit connection_id scoped strictly to the initiative's organization
+  if (connection_id && !resolvedGithubToken) {
+    if (!isValidUuid(connection_id)) {
+      return errorResponse("Invalid connection_id", 400, req);
+    }
+    const { data: selectedConn } = await serviceClient
+      .from("git_connections")
+      .select("github_token, repo_owner, repo_name, default_branch")
+      .eq("organization_id", ctx.organizationId)
+      .eq("id", connection_id)
+      .maybeSingle();
+    if (!selectedConn) {
+      return notFoundOrForbiddenResponse("Git connection", req);
+    }
+    resolvedGithubToken = selectedConn.github_token;
+    resolvedOwner = resolvedOwner || selectedConn.repo_owner;
+    resolvedRepo = resolvedRepo || selectedConn.repo_name;
+    resolvedBaseBranch = base_branch || selectedConn.default_branch || "main";
+  } else if (!resolvedGithubToken || !resolvedOwner) {
+    // Fallback to latest active Git connection when no connection_id is specified
     const { data: gitConns } = await serviceClient.from("git_connections")
       .select("github_token, repo_owner, repo_name, default_branch")
       .eq("organization_id", ctx.organizationId).eq("status", "active")
@@ -49,7 +70,7 @@ Deno.serve(async (req) => {
     return errorResponse(buildPublishError(
       "auth", "github_token / owner",
       "Configure uma conexão Git ativa em Configurações → Integrações → GitHub."
-    ), 400);
+    ), 400, req);
   }
 
   // ── Sprint 205: Pre-flight — Validate GitHub token ──
@@ -67,7 +88,7 @@ Deno.serve(async (req) => {
       const hint = statusCode === 401
         ? "Token expirado ou inválido. Gere um novo Personal Access Token com permissão 'repo'."
         : `GitHub retornou status ${statusCode}. Verifique permissões do token.`;
-      return errorResponse(buildPublishError("auth", "github_token", hint), 401);
+      return errorResponse(buildPublishError("auth", "github_token", hint), 401, req);
     }
     const ghUser = await tokenCheckResp.json();
     await pipelineLog(ctx, "github_token_validated", `Token GitHub válido — autenticado como ${ghUser.login}`);
@@ -75,7 +96,7 @@ Deno.serve(async (req) => {
     return errorResponse(buildPublishError(
       "auth", "github_token",
       `Falha ao validar token GitHub: ${tokenErr instanceof Error ? tokenErr.message : String(tokenErr)}`
-    ), 500);
+    ), 500, req);
   }
 
   const repoSlug = (resolvedRepo || initiative.title)
@@ -109,7 +130,7 @@ Deno.serve(async (req) => {
     }
 
     if (freshJobs.length > 0) {
-      return errorResponse("Uma publicação já está em andamento para esta iniciativa. Aguarde a conclusão.", 409);
+      return errorResponse("Uma publicação já está em andamento para esta iniciativa. Aguarde a conclusão.", 409, req);
     }
   }
 
@@ -144,7 +165,7 @@ Deno.serve(async (req) => {
     if (!artifacts || artifacts.length === 0) {
       await pipelineLog(ctx, "publish_skip", "Nenhum artefato encontrado — execute o pipeline de execução primeiro");
       await completeJob(ctx, jobId!, { skipped: "no_artifacts", artifacts_found: 0 });
-      return jsonResponse({ success: true, skipped: true, message: "Nenhum artefato encontrado para publicar.", artifacts_found: 0 });
+      return jsonResponse({ success: true, skipped: true, message: "Nenhum artefato encontrado para publicar.", artifacts_found: 0 }, 200, req);
     }
 
     // ═══ Sprint 205: Pre-flight — Validate critical files ═══
@@ -504,9 +525,9 @@ Retorne APENAS JSON:
       deploy_healthy: verification.deploy_healthy,
       job_id: jobId,
       publish_confirmation: publishConfirmation,
-    });
+    }, 200, req);
   } catch (e) {
     if (jobId) await failJob(ctx, jobId, e instanceof Error ? e.message : "Unknown error");
-    return errorResponse(e instanceof Error ? e.message : "Unknown error");
+    return errorResponse(e instanceof Error ? e.message : "Unknown error", 500, req);
   }
 });

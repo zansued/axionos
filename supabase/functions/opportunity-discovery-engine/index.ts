@@ -1,5 +1,6 @@
 import { bootstrapPipeline } from "../_shared/pipeline-bootstrap.ts";
 import { jsonResponse, errorResponse } from "../_shared/cors.ts";
+import { assertSafeExternalUrl } from "../_shared/url-safety.ts";
 import { callAI } from "../_shared/ai-client.ts";
 import { pipelineLog, updateInitiative, createJob, completeJob, failJob } from "../_shared/pipeline-helpers.ts";
 
@@ -34,7 +35,8 @@ Deno.serve(async (req) => {
 
       if (firecrawlApiKey) {
         try {
-          console.log("Scraping reference URL:", initiative.reference_url);
+          const safeReferenceUrl = assertSafeExternalUrl(initiative.reference_url).toString();
+          console.log("Scraping reference URL:", safeReferenceUrl);
           const scrapeResp = await fetch(`${firecrawlBaseUrl}/v1/scrape`, {
             method: "POST",
             headers: {
@@ -42,7 +44,7 @@ Deno.serve(async (req) => {
               "Content-Type": "application/json",
             },
             body: JSON.stringify({
-              url: initiative.reference_url,
+              url: safeReferenceUrl,
               formats: ["markdown"],
               onlyMainContent: true,
             }),
@@ -209,7 +211,7 @@ Analyze this opportunity thoroughly and return the JSON report.`;
       opportunity_score: report.opportunity_score,
       recommendation: report.recommendation,
       report,
-    });
+    }, 200, req);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     console.error("Opportunity Discovery Engine error:", msg);
@@ -218,6 +220,6 @@ Analyze this opportunity thoroughly and return the JSON report.`;
     await updateInitiative(ctx, { stage_status: "draft" });
     await pipelineLog(ctx, "opportunity_discovery_error", `Opportunity Discovery failed: ${msg}`);
 
-    return errorResponse(msg);
+    return errorResponse(msg, 500, req);
   }
 });

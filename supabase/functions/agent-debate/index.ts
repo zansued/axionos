@@ -93,12 +93,13 @@ async function startDebate(sb: any, p: any) {
 async function addPosition(sb: any, p: any) {
   const { session_id, organization_id, agent_id, position_label, reasoning, evidence_refs, confidence, round_number, position_type } = p;
 
-  // Check debate is open/active
+  // Check debate is open/active and belongs to caller's organization
   const { data: session } = await sb
     .from("agent_debate_sessions")
     .select("status, max_rounds, current_round")
     .eq("id", session_id)
-    .single();
+    .eq("organization_id", organization_id)
+    .maybeSingle();
 
   if (!session || !["open", "active"].includes(session.status))
     return json({ error: "Debate is not accepting positions" }, 400);
@@ -129,7 +130,8 @@ async function addPosition(sb: any, p: any) {
   await sb
     .from("agent_debate_sessions")
     .update({ status: "active", current_round: effectiveRound, updated_at: new Date().toISOString() })
-    .eq("id", session_id);
+    .eq("id", session_id)
+    .eq("organization_id", organization_id);
 
   return json({ position: data });
 }
@@ -141,7 +143,8 @@ async function challengePosition(sb: any, p: any) {
     .from("agent_debate_sessions")
     .select("status, max_rounds, current_round")
     .eq("id", session_id)
-    .single();
+    .eq("organization_id", organization_id)
+    .maybeSingle();
 
   if (!session || !["open", "active"].includes(session.status))
     return json({ error: "Debate is not accepting arguments" }, 400);
@@ -171,6 +174,14 @@ async function challengePosition(sb: any, p: any) {
 async function resolveDebate(sb: any, p: any) {
   const { session_id, organization_id, winning_position_id, resolution_type, resolution_summary, confidence, dissenting_views, requires_human_review } = p;
 
+  const { data: existingSession } = await sb
+    .from("agent_debate_sessions")
+    .select("id")
+    .eq("id", session_id)
+    .eq("organization_id", organization_id)
+    .maybeSingle();
+  if (!existingSession) return json({ error: "Debate session not found" }, 404);
+
   const { data: resolution, error } = await sb
     .from("agent_debate_resolutions")
     .insert({
@@ -197,15 +208,16 @@ async function resolveDebate(sb: any, p: any) {
       resolution_confidence: confidence || 0.5,
       updated_at: new Date().toISOString(),
     })
-    .eq("id", session_id);
+    .eq("id", session_id)
+    .eq("organization_id", organization_id);
 
   return json({ resolution });
 }
 
 async function escalateDebate(sb: any, p: any) {
-  const { session_id, escalation_reason } = p;
+  const { session_id, organization_id, escalation_reason } = p;
 
-  const { error } = await sb
+  const { data: updated, error } = await sb
     .from("agent_debate_sessions")
     .update({
       status: "escalated",
@@ -213,9 +225,13 @@ async function escalateDebate(sb: any, p: any) {
       escalation_reason: escalation_reason || "Unresolved conflict requires human review",
       updated_at: new Date().toISOString(),
     })
-    .eq("id", session_id);
+    .eq("id", session_id)
+    .eq("organization_id", organization_id)
+    .select("id")
+    .maybeSingle();
 
   if (error) return json({ error: error.message }, 400);
+  if (!updated) return json({ error: "Debate session not found" }, 404);
   return json({ escalated: true });
 }
 
@@ -237,14 +253,16 @@ async function listDebates(sb: any, p: any) {
 }
 
 async function debateDetail(sb: any, p: any) {
-  const { session_id } = p;
+  const { session_id, organization_id } = p;
 
   const [sessRes, posRes, argRes, resRes] = await Promise.all([
-    sb.from("agent_debate_sessions").select("*").eq("id", session_id).single(),
-    sb.from("agent_debate_positions").select("*").eq("session_id", session_id).order("round_number"),
-    sb.from("agent_debate_arguments").select("*").eq("session_id", session_id).order("round_number"),
-    sb.from("agent_debate_resolutions").select("*").eq("session_id", session_id),
+    sb.from("agent_debate_sessions").select("*").eq("id", session_id).eq("organization_id", organization_id).maybeSingle(),
+    sb.from("agent_debate_positions").select("*").eq("session_id", session_id).eq("organization_id", organization_id).order("round_number"),
+    sb.from("agent_debate_arguments").select("*").eq("session_id", session_id).eq("organization_id", organization_id).order("round_number"),
+    sb.from("agent_debate_resolutions").select("*").eq("session_id", session_id).eq("organization_id", organization_id),
   ]);
+
+  if (!sessRes.data) return json({ error: "Debate session not found" }, 404);
 
   return json({
     session: sessRes.data,
@@ -255,14 +273,16 @@ async function debateDetail(sb: any, p: any) {
 }
 
 async function explainResolution(sb: any, p: any) {
-  const { session_id } = p;
+  const { session_id, organization_id } = p;
 
   const [sessRes, posRes, argRes, resRes] = await Promise.all([
-    sb.from("agent_debate_sessions").select("*").eq("id", session_id).single(),
-    sb.from("agent_debate_positions").select("*").eq("session_id", session_id).order("round_number"),
-    sb.from("agent_debate_arguments").select("*").eq("session_id", session_id).order("round_number"),
-    sb.from("agent_debate_resolutions").select("*").eq("session_id", session_id),
+    sb.from("agent_debate_sessions").select("*").eq("id", session_id).eq("organization_id", organization_id).maybeSingle(),
+    sb.from("agent_debate_positions").select("*").eq("session_id", session_id).eq("organization_id", organization_id).order("round_number"),
+    sb.from("agent_debate_arguments").select("*").eq("session_id", session_id).eq("organization_id", organization_id).order("round_number"),
+    sb.from("agent_debate_resolutions").select("*").eq("session_id", session_id).eq("organization_id", organization_id),
   ]);
+
+  if (!sessRes.data) return json({ error: "Debate session not found" }, 404);
 
   const session = sessRes.data;
   const positions = posRes.data || [];

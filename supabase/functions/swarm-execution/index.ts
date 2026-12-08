@@ -125,12 +125,27 @@ async function createCampaign(sb: any, p: any) {
   return json({ campaign: data });
 }
 
+async function assertCampaignOwned(sb: any, campaignId: string, organizationId: string): Promise<boolean> {
+  if (!campaignId || !organizationId) return false;
+  const { data } = await sb
+    .from("swarm_execution_campaigns")
+    .select("id")
+    .eq("id", campaignId)
+    .eq("organization_id", organizationId)
+    .maybeSingle();
+  return Boolean(data);
+}
+
 async function updateCampaignStatus(sb: any, p: any, status: string) {
-  const { error } = await sb
+  const { data, error } = await sb
     .from("swarm_execution_campaigns")
     .update({ status, updated_at: new Date().toISOString() })
-    .eq("id", p.campaign_id);
+    .eq("id", p.campaign_id)
+    .eq("organization_id", p.organization_id)
+    .select("id")
+    .maybeSingle();
   if (error) return json({ error: error.message }, 400);
+  if (!data) return json({ error: "Campaign not found" }, 404);
 
   await sb.from("swarm_execution_events").insert({
     campaign_id: p.campaign_id,
@@ -143,27 +158,38 @@ async function updateCampaignStatus(sb: any, p: any, status: string) {
 }
 
 async function abortSwarm(sb: any, p: any) {
+  if (!(await assertCampaignOwned(sb, p.campaign_id, p.organization_id))) {
+    return json({ error: "Campaign not found" }, 404);
+  }
   // Abort all running branches
   await sb
     .from("swarm_execution_branches")
     .update({ status: "aborted", updated_at: new Date().toISOString() })
     .eq("campaign_id", p.campaign_id)
+    .eq("organization_id", p.organization_id)
     .in("status", ["pending", "running", "retrying"]);
 
   return await updateCampaignStatus(sb, p, "aborted");
 }
 
 async function rollbackSwarm(sb: any, p: any) {
+  if (!(await assertCampaignOwned(sb, p.campaign_id, p.organization_id))) {
+    return json({ error: "Campaign not found" }, 404);
+  }
   await sb
     .from("swarm_execution_branches")
     .update({ status: "rolled_back", updated_at: new Date().toISOString() })
     .eq("campaign_id", p.campaign_id)
+    .eq("organization_id", p.organization_id)
     .in("status", ["pending", "running", "completed", "retrying"]);
 
   return await updateCampaignStatus(sb, p, "rolled_back");
 }
 
 async function addBranch(sb: any, p: any) {
+  if (!(await assertCampaignOwned(sb, p.campaign_id, p.organization_id))) {
+    return json({ error: "Campaign not found" }, 404);
+  }
   const { data, error } = await sb
     .from("swarm_execution_branches")
     .insert({
@@ -188,14 +214,18 @@ async function updateBranch(sb: any, p: any) {
   if (p.result_artifacts) update.result_artifacts = p.result_artifacts;
   if (p.retries_used !== undefined) update.retries_used = p.retries_used;
 
-  const { error } = await sb
+  const { data: updated, error } = await sb
     .from("swarm_execution_branches")
     .update(update)
-    .eq("id", p.branch_id);
+    .eq("id", p.branch_id)
+    .eq("organization_id", p.organization_id)
+    .select("id, campaign_id")
+    .maybeSingle();
   if (error) return json({ error: error.message }, 400);
+  if (!updated) return json({ error: "Branch not found" }, 404);
 
   await sb.from("swarm_execution_events").insert({
-    campaign_id: p.campaign_id,
+    campaign_id: updated.campaign_id,
     organization_id: p.organization_id,
     event_type: `branch.${p.status || "updated"}`,
     branch_id: p.branch_id,
@@ -207,6 +237,9 @@ async function updateBranch(sb: any, p: any) {
 }
 
 async function addCheckpoint(sb: any, p: any) {
+  if (!(await assertCampaignOwned(sb, p.campaign_id, p.organization_id))) {
+    return json({ error: "Campaign not found" }, 404);
+  }
   const { data, error } = await sb
     .from("swarm_execution_checkpoints")
     .insert({
@@ -227,6 +260,9 @@ async function addCheckpoint(sb: any, p: any) {
 }
 
 async function addEvent(sb: any, p: any) {
+  if (!(await assertCampaignOwned(sb, p.campaign_id, p.organization_id))) {
+    return json({ error: "Campaign not found" }, 404);
+  }
   const { data, error } = await sb
     .from("swarm_execution_events")
     .insert({
@@ -258,12 +294,13 @@ async function listCampaigns(sb: any, p: any) {
 
 async function campaignDetail(sb: any, p: any) {
   const [campRes, agentRes, branchRes, cpRes, evtRes] = await Promise.all([
-    sb.from("swarm_execution_campaigns").select("*").eq("id", p.campaign_id).single(),
-    sb.from("swarm_execution_agents").select("*").eq("campaign_id", p.campaign_id),
-    sb.from("swarm_execution_branches").select("*").eq("campaign_id", p.campaign_id).order("created_at"),
-    sb.from("swarm_execution_checkpoints").select("*").eq("campaign_id", p.campaign_id).order("created_at"),
-    sb.from("swarm_execution_events").select("*").eq("campaign_id", p.campaign_id).order("created_at", { ascending: false }).limit(50),
+    sb.from("swarm_execution_campaigns").select("*").eq("id", p.campaign_id).eq("organization_id", p.organization_id).maybeSingle(),
+    sb.from("swarm_execution_agents").select("*").eq("campaign_id", p.campaign_id).eq("organization_id", p.organization_id),
+    sb.from("swarm_execution_branches").select("*").eq("campaign_id", p.campaign_id).eq("organization_id", p.organization_id).order("created_at"),
+    sb.from("swarm_execution_checkpoints").select("*").eq("campaign_id", p.campaign_id).eq("organization_id", p.organization_id).order("created_at"),
+    sb.from("swarm_execution_events").select("*").eq("campaign_id", p.campaign_id).eq("organization_id", p.organization_id).order("created_at", { ascending: false }).limit(50),
   ]);
+  if (!campRes.data) return json({ error: "Campaign not found" }, 404);
   return json({
     campaign: campRes.data,
     agents: agentRes.data || [],
@@ -275,6 +312,7 @@ async function campaignDetail(sb: any, p: any) {
 
 async function explainSwarmState(sb: any, p: any) {
   const detail = await campaignDetail(sb, p);
+  if ((detail as Response).status === 404) return detail;
   const body = JSON.parse(await (detail as Response).text());
   const c = body.campaign;
   const branches = body.branches || [];
@@ -318,9 +356,9 @@ async function parallelWaveSchedule(sb: any, p: any) {
 
   // Fetch campaign and branches
   const [campRes, branchRes, agentRes] = await Promise.all([
-    sb.from("swarm_execution_campaigns").select("*").eq("id", campaign_id).single(),
-    sb.from("swarm_execution_branches").select("*").eq("campaign_id", campaign_id).order("created_at"),
-    sb.from("swarm_execution_agents").select("*").eq("campaign_id", campaign_id),
+    sb.from("swarm_execution_campaigns").select("*").eq("id", campaign_id).eq("organization_id", organization_id).maybeSingle(),
+    sb.from("swarm_execution_branches").select("*").eq("campaign_id", campaign_id).eq("organization_id", organization_id).order("created_at"),
+    sb.from("swarm_execution_agents").select("*").eq("campaign_id", campaign_id).eq("organization_id", organization_id),
   ]);
 
   const campaign = campRes.data;
@@ -346,7 +384,8 @@ async function parallelWaveSchedule(sb: any, p: any) {
     if (b.status === "pending") {
       await sb.from("swarm_execution_branches")
         .update({ status: "running", updated_at: new Date().toISOString() })
-        .eq("id", b.id);
+        .eq("id", b.id)
+        .eq("organization_id", organization_id);
       wave0Ids.push(b.id);
     } else if (b.status === "running") {
       wave0Ids.push(b.id);
@@ -373,7 +412,8 @@ async function parallelWaveSchedule(sb: any, p: any) {
               source_build_branches: buildWithArtifacts.map((bb: any) => bb.id),
             },
           })
-          .eq("id", b.id);
+          .eq("id", b.id)
+          .eq("organization_id", organization_id);
         wave1Ids.push(b.id);
       }
     }
@@ -393,7 +433,8 @@ async function parallelWaveSchedule(sb: any, p: any) {
             updated_at: new Date().toISOString(),
             branch_plan: { ...(b.branch_plan || {}), parallel_wave: 2 },
           })
-          .eq("id", b.id);
+          .eq("id", b.id)
+          .eq("organization_id", organization_id);
         wave2Ids.push(b.id);
       }
     }
@@ -453,6 +494,10 @@ async function registerAgentContract(sb: any, p: any) {
   const validation = validateAgentContract(p.contract);
   if (!validation.valid) return json({ error: validation.error }, 400);
 
+  if (!(await assertCampaignOwned(sb, p.campaign_id, p.organization_id))) {
+    return json({ error: "Campaign not found" }, 404);
+  }
+
   const contract = validation.contract;
 
   // Update or insert agent with contract metadata
@@ -464,7 +509,8 @@ async function registerAgentContract(sb: any, p: any) {
       updated_at: new Date().toISOString(),
     })
     .eq("campaign_id", p.campaign_id)
-    .eq("agent_id", contract.agent_id);
+    .eq("agent_id", contract.agent_id)
+    .eq("organization_id", p.organization_id);
 
   if (error) return json({ error: error.message }, 400);
 
@@ -480,6 +526,9 @@ async function registerAgentContract(sb: any, p: any) {
 }
 
 async function delegateTask(sb: any, p: any) {
+  if (!(await assertCampaignOwned(sb, p.campaign_id, p.organization_id))) {
+    return json({ error: "Campaign not found" }, 404);
+  }
   const delegation: TaskDelegation = {
     delegation_id: crypto.randomUUID(),
     from_agent_id: p.from_agent_id,
@@ -551,7 +600,7 @@ async function reviewDelegation(sb: any, p: any) {
     escalated: "blocked",
   };
 
-  const { error } = await sb
+  const { data: updatedBranch, error } = await sb
     .from("swarm_execution_branches")
     .update({
       status: statusMap[verdict] || "completed",
@@ -559,12 +608,16 @@ async function reviewDelegation(sb: any, p: any) {
       result_artifacts: { delegation_result: result },
       updated_at: new Date().toISOString(),
     })
-    .eq("id", p.branch_id);
+    .eq("id", p.branch_id)
+    .eq("organization_id", p.organization_id)
+    .select("id, campaign_id")
+    .maybeSingle();
 
   if (error) return json({ error: error.message }, 400);
+  if (!updatedBranch) return json({ error: "Branch not found" }, 404);
 
   await sb.from("swarm_execution_events").insert({
-    campaign_id: p.campaign_id,
+    campaign_id: updatedBranch.campaign_id,
     organization_id: p.organization_id,
     agent_id: p.reviewer_agent_id || null,
     branch_id: p.branch_id,
@@ -591,15 +644,19 @@ async function createOrchestrationPlan(sb: any, p: any) {
   };
 
   // Store plan in campaign execution_plan
-  const { error } = await sb
+  const { data: updatedCamp, error } = await sb
     .from("swarm_execution_campaigns")
     .update({
       execution_plan: plan,
       updated_at: new Date().toISOString(),
     })
-    .eq("id", p.campaign_id);
+    .eq("id", p.campaign_id)
+    .eq("organization_id", p.organization_id)
+    .select("id")
+    .maybeSingle();
 
   if (error) return json({ error: error.message }, 400);
+  if (!updatedCamp) return json({ error: "Campaign not found" }, 404);
 
   await sb.from("swarm_execution_events").insert({
     campaign_id: p.campaign_id,
@@ -724,7 +781,8 @@ async function launchContractedCampaign(sb: any, p: any) {
 
   await sb.from("swarm_execution_campaigns")
     .update({ execution_plan: plan, updated_at: new Date().toISOString() })
-    .eq("id", campaign.id);
+    .eq("id", campaign.id)
+    .eq("organization_id", organization_id);
 
   await sb.from("swarm_execution_events").insert({
     campaign_id: campaign.id,

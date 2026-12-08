@@ -19,7 +19,9 @@ const SCHEDULER_CONFIG: SchedulerConfig = {
 };
 
 Deno.serve(async (req) => {
-  const result = await bootstrapPipeline(req, "pipeline-execution");
+  const result = await bootstrapPipeline(req, "pipeline-execution", {
+    allowedRoles: ["owner", "admin", "editor"],
+  });
   if (result instanceof Response) return result;
   const { user, initiative, ctx, serviceClient, apiKey } = result;
 

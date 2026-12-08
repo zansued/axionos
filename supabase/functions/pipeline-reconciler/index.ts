@@ -1,5 +1,5 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
 import { corsHeaders, handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
+import { authenticate, requireInitiativeMembership, requireOrgMembership } from "../_shared/auth.ts";
 import { validateTransition, isTerminalStatus } from "../_shared/initiative-state-machine.ts";
 
 /**
@@ -18,26 +18,25 @@ Deno.serve(async (req) => {
   const cors = handleCors(req);
   if (cors) return cors;
 
-  const authHeader = req.headers.get("Authorization");
-  if (!authHeader?.startsWith("Bearer ")) {
-    return errorResponse("Unauthorized", 401);
-  }
-
-  const serviceClient = createClient(
-    Deno.env.get("SUPABASE_URL")!,
-    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
-  );
-  const userClient = createClient(
-    Deno.env.get("SUPABASE_URL")!,
-    Deno.env.get("SUPABASE_ANON_KEY")!,
-    { global: { headers: { Authorization: authHeader } } },
-  );
-
-  const { data: { user }, error: userErr } = await userClient.auth.getUser();
-  if (userErr || !user) return errorResponse("Unauthorized", 401);
+  const auth = await authenticate(req);
+  if (auth instanceof Response) return auth;
+  const { user, serviceClient } = auth;
 
   const body = await req.json();
   const { initiativeId, organizationId, mode = "audit" } = body;
+
+  if (!initiativeId && !organizationId) {
+    return errorResponse("initiativeId or organizationId required", 400, req);
+  }
+
+  if (initiativeId) {
+    const membership = await requireInitiativeMembership(serviceClient, user.id, initiativeId, { req });
+    if (membership instanceof Response) return membership;
+  }
+  if (organizationId) {
+    const denied = await requireOrgMembership(serviceClient, user.id, organizationId, { req });
+    if (denied) return denied;
+  }
 
   // Scope: single initiative or org-wide
   let query = serviceClient
@@ -49,7 +48,7 @@ Deno.serve(async (req) => {
   } else if (organizationId) {
     query = query.eq("organization_id", organizationId);
   } else {
-    return errorResponse("initiativeId or organizationId required", 400);
+    return errorResponse("initiativeId or organizationId required", 400, req);
   }
 
   const { data: initiatives, error: initErr } = await query;

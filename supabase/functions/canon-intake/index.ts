@@ -1,4 +1,6 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { handleCors, jsonResponse, notFoundOrForbiddenResponse } from "../_shared/cors.ts";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
+import { isValidUuid } from "../_shared/url-safety.ts";
 import { buildSourceRegistration } from "../_shared/canon-intake/canon-source-registry.ts";
 import { evaluateSourceTrust } from "../_shared/canon-intake/canon-source-trust-evaluator.ts";
 import { enforceIntakePolicy } from "../_shared/canon-intake/canon-intake-policy-engine.ts";
@@ -6,23 +8,34 @@ import { initiateSyncRun, completeSyncRun } from "../_shared/canon-intake/canon-
 import { buildCandidateEntry } from "../_shared/canon-intake/canon-candidate-intake.ts";
 import { explainCanonIntake, explainSourceTrust } from "../_shared/canon-intake/canon-source-explainer.ts";
 
-const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
-};
-
-const json = (data: unknown, status = 200) =>
-  new Response(JSON.stringify(data), { status, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+const ALLOWED_SOURCE_UPDATE_FIELDS = [
+  "source_name",
+  "source_type",
+  "source_url",
+  "domain_scope",
+  "sync_policy",
+  "approved_categories",
+  "source_notes",
+  "status",
+  "domain_id",
+  "category_id",
+] as const;
 
 Deno.serve(async (req) => {
-  if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
+  const cors = handleCors(req);
+  if (cors) return cors;
+
+  const json = (data: unknown, status = 200) => jsonResponse(data, status, req);
 
   try {
-    const supabase = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!
-    );
+    const auth = await authenticateWithRateLimit(req, "canon-intake");
+    if (auth instanceof Response) return auth;
+    const { user, serviceClient: supabase } = auth;
+
     const { action, organization_id, payload } = await req.json();
+
+    const denied = await requireOrgMembership(supabase, user.id, organization_id, { req });
+    if (denied) return denied;
 
     switch (action) {
       // ── Source CRUD ──
@@ -44,14 +57,37 @@ Deno.serve(async (req) => {
       }
 
       case "update_source": {
-        const { id, ...updates } = payload;
-        const { error } = await supabase.from("canon_sources").update({ ...updates, updated_at: new Date().toISOString() }).eq("id", id);
+        const id = payload?.id;
+        if (!isValidUuid(id)) return json({ error: "Valid source id is required" }, 400);
+        const safeUpdates: Record<string, unknown> = {};
+        for (const field of ALLOWED_SOURCE_UPDATE_FIELDS) {
+          if (Object.prototype.hasOwnProperty.call(payload, field) && payload[field] !== undefined) {
+            safeUpdates[field] = payload[field];
+          }
+        }
+        if (Object.keys(safeUpdates).length === 0) {
+          return json({ error: "No valid updatable fields provided" }, 400);
+        }
+        const { error } = await supabase
+          .from("canon_sources")
+          .update({ ...safeUpdates, updated_at: new Date().toISOString() })
+          .eq("id", id)
+          .eq("organization_id", organization_id);
         if (error) throw error;
         return json({ success: true });
       }
 
       // ── Trust Profiles ──
       case "evaluate_trust": {
+        if (!isValidUuid(payload?.source_id)) return json({ error: "Valid source_id is required" }, 400);
+        const { data: ownedSource } = await supabase
+          .from("canon_sources")
+          .select("id")
+          .eq("id", payload.source_id)
+          .eq("organization_id", organization_id)
+          .maybeSingle();
+        if (!ownedSource) return notFoundOrForbiddenResponse("Source", req);
+
         const evaluation = evaluateSourceTrust(payload);
         const { error } = await supabase.from("canon_source_trust_profiles").upsert({
           organization_id,
@@ -63,7 +99,7 @@ Deno.serve(async (req) => {
           promotable: evaluation.promotable,
           evaluation_notes: evaluation.rationale.join(", "),
           last_evaluated_at: new Date().toISOString(),
-          evaluated_by: payload.evaluated_by || "system",
+          evaluated_by: auth.isServiceRole ? (payload.evaluated_by || "system") : user.id,
         }, { onConflict: "source_id" });
         if (error) throw error;
         return json(evaluation);
@@ -94,8 +130,12 @@ Deno.serve(async (req) => {
       }
 
       case "review_candidate": {
-        const { id, verdict, review_notes, reviewed_by } = payload;
-        const updates: Record<string, unknown> = { reviewed_by, updated_at: new Date().toISOString() };
+        const { id, verdict, review_notes, reviewed_by } = payload || {};
+        if (!isValidUuid(id)) return json({ error: "Valid candidate id is required" }, 400);
+        const updates: Record<string, unknown> = {
+          reviewed_by: auth.isServiceRole ? (reviewed_by || user.id) : user.id,
+          updated_at: new Date().toISOString(),
+        };
         if (verdict === "approve") {
           updates.internal_validation_status = "approved";
         } else if (verdict === "reject") {
@@ -103,7 +143,11 @@ Deno.serve(async (req) => {
           updates.promotion_status = "rejected";
           updates.promotion_decision_reason = review_notes || "Rejected during review";
         }
-        const { error } = await supabase.from("canon_candidate_entries").update(updates).eq("id", id);
+        const { error } = await supabase
+          .from("canon_candidate_entries")
+          .update(updates)
+          .eq("id", id)
+          .eq("organization_id", organization_id);
         if (error) throw error;
         return json({ success: true });
       }
@@ -123,12 +167,21 @@ Deno.serve(async (req) => {
       }
 
       case "complete_sync": {
+        if (!isValidUuid(payload?.run_id)) return json({ error: "Valid run_id is required" }, 400);
         const updates = completeSyncRun(payload);
-        const { error } = await supabase.from("canon_source_sync_runs").update(updates).eq("id", payload.run_id);
+        const { error } = await supabase
+          .from("canon_source_sync_runs")
+          .update(updates)
+          .eq("id", payload.run_id)
+          .eq("organization_id", organization_id);
         if (error) throw error;
-        // Update source last_synced_at
-        if (payload.source_id) {
-          await supabase.from("canon_sources").update({ last_synced_at: new Date().toISOString() }).eq("id", payload.source_id);
+        // Update source last_synced_at (scoped to org)
+        if (payload.source_id && isValidUuid(payload.source_id)) {
+          await supabase
+            .from("canon_sources")
+            .update({ last_synced_at: new Date().toISOString() })
+            .eq("id", payload.source_id)
+            .eq("organization_id", organization_id);
         }
         return json({ success: true });
       }
@@ -213,20 +266,20 @@ Deno.serve(async (req) => {
           .single();
         if (insertErr) throw insertErr;
 
-        // Update candidate
+        // Update candidate (scoped to org)
         await supabase.from("canon_candidate_entries").update({
           promotion_status: "promoted",
           promoted_entry_id: entry.id,
           promoted_at: new Date().toISOString(),
           updated_at: new Date().toISOString(),
-        }).eq("id", candidate_id);
+        }).eq("id", candidate_id).eq("organization_id", organization_id);
 
-        // Update source lifecycle if exists
+        // Update source lifecycle if exists (scoped to org)
         if (candidate.source_id) {
           await supabase.from("canon_sources").update({
             ingestion_lifecycle_state: "canon_promoted",
             updated_at: new Date().toISOString(),
-          }).eq("id", candidate.source_id);
+          }).eq("id", candidate.source_id).eq("organization_id", organization_id);
         }
 
         return json({ success: true, entry });

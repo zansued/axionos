@@ -1,4 +1,4 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -9,13 +9,16 @@ const corsHeaders = {
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
+  const auth = await authenticateWithRateLimit(req, "federated-intelligence-boundaries");
+  if (auth instanceof Response) return auth;
+
   try {
-    const supabase = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
-    );
+    const supabase = auth.serviceClient;
 
     const { action, organization_id, boundary_id, signal_type, source_scope, target_scope, payload } = await req.json();
+
+    const denied = await requireOrgMembership(supabase, auth.user.id, organization_id, { req });
+    if (denied) return denied;
 
     // ── overview ──
     if (action === "overview") {
@@ -65,7 +68,7 @@ Deno.serve(async (req) => {
       }
 
       const boundary = boundaryData[0];
-      const { data: policies } = await supabase.from("boundary_transfer_policies").select("*").eq("boundary_id", boundary.id).eq("active", true);
+      const { data: policies } = await supabase.from("boundary_transfer_policies").select("*").eq("boundary_id", boundary.id).eq("organization_id", organization_id).eq("active", true);
 
       // Evaluate
       const isHard = boundary.boundary_type === "hard";
@@ -143,10 +146,10 @@ Deno.serve(async (req) => {
     // ── explain ──
     if (action === "explain" && boundary_id) {
       const [{ data: boundary }, { data: policies }, { data: transfers }, { data: violations }] = await Promise.all([
-        supabase.from("federated_boundaries").select("*").eq("id", boundary_id).single(),
-        supabase.from("boundary_transfer_policies").select("*").eq("boundary_id", boundary_id),
-        supabase.from("federated_transfer_events").select("*").eq("boundary_id", boundary_id).order("created_at", { ascending: false }).limit(10),
-        supabase.from("boundary_violation_events").select("*").eq("boundary_id", boundary_id).order("created_at", { ascending: false }).limit(5),
+        supabase.from("federated_boundaries").select("*").eq("id", boundary_id).eq("organization_id", organization_id).single(),
+        supabase.from("boundary_transfer_policies").select("*").eq("boundary_id", boundary_id).eq("organization_id", organization_id),
+        supabase.from("federated_transfer_events").select("*").eq("boundary_id", boundary_id).eq("organization_id", organization_id).order("created_at", { ascending: false }).limit(10),
+        supabase.from("boundary_violation_events").select("*").eq("boundary_id", boundary_id).eq("organization_id", organization_id).order("created_at", { ascending: false }).limit(5),
       ]);
 
       return new Response(JSON.stringify({ boundary, policies, recent_transfers: transfers, recent_violations: violations }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });

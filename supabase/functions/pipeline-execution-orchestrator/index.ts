@@ -27,7 +27,9 @@ const TIME_BUDGET_MS = 110_000; // 110s — leave 40s buffer before Deno's ~150s
 
 Deno.serve(async (req) => {
   const startTime = Date.now();
-  const result = await bootstrapPipeline(req, "pipeline-execution-orchestrator");
+  const result = await bootstrapPipeline(req, "pipeline-execution-orchestrator", {
+    allowedRoles: ["owner", "admin", "editor"],
+  });
   if (result instanceof Response) return result;
   const { user, initiative, ctx, serviceClient, apiKey } = result;
 

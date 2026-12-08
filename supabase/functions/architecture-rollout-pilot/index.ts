@@ -1,4 +1,4 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -8,14 +8,18 @@ const corsHeaders = {
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
+  const auth = await authenticateWithRateLimit(req, "architecture-rollout-pilot");
+  if (auth instanceof Response) return auth;
+
   try {
-    const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-    const supabaseKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-    const sc = createClient(supabaseUrl, supabaseKey);
+    const sc = auth.serviceClient;
     const body = await req.json();
     const { action, organization_id, ...params } = body;
 
     if (!organization_id) throw new Error("organization_id required");
+
+    const denied = await requireOrgMembership(sc, auth.user.id, organization_id, { req });
+    if (denied) return denied;
 
     // Overview
     if (action === "overview") {
@@ -67,9 +71,9 @@ Deno.serve(async (req) => {
     if (action === "explain") {
       const { pilot_id } = params;
       if (!pilot_id) throw new Error("pilot_id required");
-      const { data: pilot } = await sc.from("architecture_rollout_pilots").select("*").eq("id", pilot_id).single();
+      const { data: pilot } = await sc.from("architecture_rollout_pilots").select("*").eq("id", pilot_id).eq("organization_id", organization_id).single();
       if (!pilot) throw new Error("Pilot not found");
-      const { data: plan } = await sc.from("architecture_change_plans").select("*").eq("id", pilot.plan_id).single();
+      const { data: plan } = await sc.from("architecture_change_plans").select("*").eq("id", pilot.plan_id).eq("organization_id", organization_id).single();
       return new Response(JSON.stringify({
         pilot,
         plan: plan || {},
@@ -125,7 +129,7 @@ Deno.serve(async (req) => {
     if (action === "approve_pilot") {
       const { pilot_id, review_notes } = params;
       if (!pilot_id) throw new Error("pilot_id required");
-      await sc.from("architecture_rollout_pilots").update({ status: "approved" }).eq("id", pilot_id);
+      await sc.from("architecture_rollout_pilots").update({ status: "approved" }).eq("id", pilot_id).eq("organization_id", organization_id);
       await sc.from("architecture_rollout_pilot_reviews").insert({
         organization_id, pilot_id, review_status: "approved", review_notes: review_notes || null,
       });
@@ -136,9 +140,9 @@ Deno.serve(async (req) => {
     if (action === "activate_pilot") {
       const { pilot_id } = params;
       if (!pilot_id) throw new Error("pilot_id required");
-      const { data: pilot } = await sc.from("architecture_rollout_pilots").select("status").eq("id", pilot_id).single();
+      const { data: pilot } = await sc.from("architecture_rollout_pilots").select("status").eq("id", pilot_id).eq("organization_id", organization_id).single();
       if (!pilot || pilot.status !== "approved") throw new Error("Pilot must be approved to activate");
-      await sc.from("architecture_rollout_pilots").update({ status: "active" }).eq("id", pilot_id);
+      await sc.from("architecture_rollout_pilots").update({ status: "active" }).eq("id", pilot_id).eq("organization_id", organization_id);
       return new Response(JSON.stringify({ success: true }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
     }
 
@@ -146,7 +150,7 @@ Deno.serve(async (req) => {
     if (action === "pause_pilot") {
       const { pilot_id, review_notes } = params;
       if (!pilot_id) throw new Error("pilot_id required");
-      await sc.from("architecture_rollout_pilots").update({ status: "paused" }).eq("id", pilot_id);
+      await sc.from("architecture_rollout_pilots").update({ status: "paused" }).eq("id", pilot_id).eq("organization_id", organization_id);
       await sc.from("architecture_rollout_pilot_reviews").insert({
         organization_id, pilot_id, review_status: "paused", review_notes: review_notes || null,
       });
@@ -157,9 +161,9 @@ Deno.serve(async (req) => {
     if (action === "rollback_pilot") {
       const { pilot_id, rollback_reason, rollback_mode } = params;
       if (!pilot_id) throw new Error("pilot_id required");
-      const { data: pilot } = await sc.from("architecture_rollout_pilots").select("*").eq("id", pilot_id).single();
+      const { data: pilot } = await sc.from("architecture_rollout_pilots").select("*").eq("id", pilot_id).eq("organization_id", organization_id).single();
       if (!pilot || !["active", "paused"].includes(pilot.status)) throw new Error("Pilot must be active or paused to rollback");
-      await sc.from("architecture_rollout_pilots").update({ status: "rolled_back" }).eq("id", pilot_id);
+      await sc.from("architecture_rollout_pilots").update({ status: "rolled_back" }).eq("id", pilot_id).eq("organization_id", organization_id);
       await sc.from("architecture_rollout_pilot_rollbacks").insert({
         organization_id, pilot_id,
         restored_state: { baseline_ref: pilot.baseline_ref, restored_at: new Date().toISOString() },
@@ -176,7 +180,7 @@ Deno.serve(async (req) => {
     if (action === "reject_pilot") {
       const { pilot_id, review_notes, review_reason_codes } = params;
       if (!pilot_id) throw new Error("pilot_id required");
-      await sc.from("architecture_rollout_pilots").update({ status: "rejected" }).eq("id", pilot_id);
+      await sc.from("architecture_rollout_pilots").update({ status: "rejected" }).eq("id", pilot_id).eq("organization_id", organization_id);
       await sc.from("architecture_rollout_pilot_reviews").insert({
         organization_id, pilot_id, review_status: "rejected", review_notes, review_reason_codes,
       });
@@ -187,7 +191,7 @@ Deno.serve(async (req) => {
     if (action === "archive_pilot") {
       const { pilot_id } = params;
       if (!pilot_id) throw new Error("pilot_id required");
-      await sc.from("architecture_rollout_pilots").update({ status: "archived" }).eq("id", pilot_id);
+      await sc.from("architecture_rollout_pilots").update({ status: "archived" }).eq("id", pilot_id).eq("organization_id", organization_id);
       await sc.from("architecture_rollout_pilot_reviews").insert({
         organization_id, pilot_id, review_status: "archived",
       });

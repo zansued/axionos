@@ -1,4 +1,4 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 import { ingestRuntimeEvent } from "../_shared/runtime-feedback/runtime-feedback-ingestor.ts";
 import { buildLineageLink } from "../_shared/runtime-feedback/runtime-outcome-lineage-builder.ts";
 import { correlateDeployOutcome } from "../_shared/runtime-feedback/deploy-outcome-correlator.ts";
@@ -15,9 +15,15 @@ const corsHeaders = {
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
+  const auth = await authenticateWithRateLimit(req, "runtime-feedback-mesh");
+  if (auth instanceof Response) return auth;
+
   try {
-    const supabase = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
-    const { action, organizationId, ...params } = await req.json();
+    const supabase = auth.serviceClient;
+    const { action, organizationId: rawOrgId, organization_id: snakeOrgId, ...params } = await req.json();
+    const organizationId = rawOrgId ?? snakeOrgId;
+    const denied = await requireOrgMembership(supabase, auth.user.id, organizationId, { req });
+    if (denied) return denied;
     const json = (d: unknown, s = 200) => new Response(JSON.stringify(d), { status: s, headers: { ...corsHeaders, "Content-Type": "application/json" } });
 
     switch (action) {
@@ -138,7 +144,7 @@ Deno.serve(async (req) => {
 
       case "explain_outcome_lineage": {
         if (!params.event_id) return json(explainRuntimeFeedbackMesh());
-        const { data: event } = await supabase.from("runtime_feedback_events").select("*").eq("id", params.event_id).single();
+        const { data: event } = await supabase.from("runtime_feedback_events").select("*").eq("id", params.event_id).eq("organization_id", organizationId).single();
         if (!event) return json({ error: "Event not found" }, 404);
         return json(explainOutcomeLineage({
           event_type: event.event_type, severity: event.severity,

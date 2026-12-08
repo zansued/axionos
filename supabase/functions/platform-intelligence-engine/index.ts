@@ -1,5 +1,5 @@
 // Sprint 30 — Platform Intelligence Engine (Edge Function)
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 import { aggregatePlatformBehavior, type ExecutionRecord } from "../_shared/platform-intelligence/platform-behavior-aggregator.ts";
 import { detectBottlenecks } from "../_shared/platform-intelligence/platform-bottleneck-detector.ts";
 import { analyzePlatformPatterns } from "../_shared/platform-intelligence/platform-pattern-analyzer.ts";
@@ -15,16 +15,20 @@ const corsHeaders = {
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
+  const auth = await authenticateWithRateLimit(req, "platform-intelligence-engine");
+  if (auth instanceof Response) return auth;
+
   try {
-    const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-    const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-    const supabase = createClient(supabaseUrl, serviceKey);
+    const supabase = auth.serviceClient;
 
     const { action, organization_id, insight_id, recommendation_id } = await req.json();
 
     if (!organization_id) {
       return new Response(JSON.stringify({ error: "organization_id required" }), { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } });
     }
+
+    const denied = await requireOrgMembership(supabase, auth.user.id, organization_id, { req });
+    if (denied) return denied;
 
     switch (action) {
       case "overview": {

@@ -1,5 +1,5 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
-import { corsHeaders } from "../_shared/cors.ts";
+import { handleCors, jsonResponse, errorResponse, notFoundOrForbiddenResponse } from "../_shared/cors.ts";
+import { authenticateWithRateLimit, requireOrgMembership, requireInitiativeMembership } from "../_shared/auth.ts";
 import type { DecisionSource, StrategyRanking } from "../_shared/contracts/repair-routing.schema.ts";
 import { normalizeErrorSignature } from "../_shared/repair/error-signature-normalizer.ts";
 
@@ -27,28 +27,32 @@ const STATIC_STRATEGY_MAP: Record<string, string[]> = {
 };
 
 Deno.serve(async (req) => {
-  if (req.method === "OPTIONS") {
-    return new Response(null, { headers: corsHeaders });
-  }
+  const cors = handleCors(req);
+  if (cors) return cors;
 
   try {
-    const authHeader = req.headers.get("Authorization");
-    if (!authHeader) {
-      return new Response(JSON.stringify({ error: "No authorization" }), {
-        status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-
-    const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-    const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-    const serviceClient = createClient(supabaseUrl, serviceKey);
+    const auth = await authenticateWithRateLimit(req, "repair-routing-engine");
+    if (auth instanceof Response) return auth;
+    const { user, serviceClient } = auth;
 
     const { initiative_id, error_category, error_signature, pipeline_stage, organization_id } = await req.json();
 
+    let resolvedOrgId: string;
+    if (initiative_id) {
+      const membership = await requireInitiativeMembership(serviceClient, user.id, initiative_id, { req });
+      if (membership instanceof Response) return membership;
+      if (organization_id && organization_id !== membership.organizationId) {
+        return notFoundOrForbiddenResponse("Initiative", req);
+      }
+      resolvedOrgId = membership.organizationId;
+    } else {
+      const denied = await requireOrgMembership(serviceClient, user.id, organization_id, { req });
+      if (denied) return denied;
+      resolvedOrgId = organization_id;
+    }
+
     if (!error_category) {
-      return new Response(JSON.stringify({ error: "error_category required" }), {
-        status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+      return errorResponse("error_category required", 400, req);
     }
 
     const normalized = normalizeErrorSignature(error_signature || error_category);
@@ -56,11 +60,11 @@ Deno.serve(async (req) => {
     let decisionSource: DecisionSource = "static_map";
 
     // ── LAYER 1: Strategy Effectiveness (highest priority) ──
-    if (organization_id) {
+    {
       const { data: effectiveness } = await serviceClient
         .from("strategy_effectiveness")
         .select("*")
-        .eq("organization_id", organization_id)
+        .eq("organization_id", resolvedOrgId)
         .eq("error_category", error_category)
         .gt("attempts_total", 0)
         .order("success_rate", { ascending: false });
@@ -96,11 +100,11 @@ Deno.serve(async (req) => {
     }
 
     // ── LAYER 2: Error Pattern Library ──
-    if (organization_id) {
+    {
       const { data: patterns } = await serviceClient
         .from("error_patterns")
         .select("successful_strategies, failed_strategies, success_rate, confidence_score")
-        .eq("organization_id", organization_id)
+        .eq("organization_id", resolvedOrgId)
         .eq("error_category", error_category)
         .order("frequency", { ascending: false })
         .limit(5);
@@ -156,7 +160,7 @@ Deno.serve(async (req) => {
     await serviceClient.from("repair_routing_log").insert({
       id: routingId,
       initiative_id: initiative_id || null,
-      organization_id: organization_id || null,
+      organization_id: resolvedOrgId,
       error_category,
       error_signature: normalized,
       pipeline_stage: pipeline_stage || "build_repair",
@@ -166,21 +170,17 @@ Deno.serve(async (req) => {
       decision_source: decisionSource,
     });
 
-    return new Response(JSON.stringify({
+    return jsonResponse({
       routing_id: routingId,
       selected_strategy: selectedStrategy,
       strategy_rankings: rankings,
       confidence_score: confidenceScore,
       decision_source: decisionSource,
       normalized_signature: normalized,
-    }), {
-      headers: { ...corsHeaders, "Content-Type": "application/json" },
-    });
+    }, 200, req);
 
   } catch (e: any) {
     console.error("Repair routing engine error:", e);
-    return new Response(JSON.stringify({ error: e.message }), {
-      status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" },
-    });
+    return errorResponse(e.message || "Unknown error", 500, req);
   }
 });

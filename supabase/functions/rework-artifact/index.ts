@@ -1,5 +1,6 @@
-import { handleCors, corsHeaders, jsonResponse, errorResponse } from "../_shared/cors.ts";
-import { authenticateWithRateLimit } from "../_shared/auth.ts";
+import { handleCors, corsHeaders, jsonResponse, errorResponse, notFoundOrForbiddenResponse } from "../_shared/cors.ts";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
+import { isValidUuid } from "../_shared/url-safety.ts";
 import { callAI } from "../_shared/ai-client.ts";
 
 const MAX_REWORK_ITERATIONS = 3;
@@ -14,7 +15,9 @@ Deno.serve(async (req) => {
     const { user, userClient, serviceClient } = auth;
 
     const { artifactId, feedback, autoMode } = await req.json();
-    if (!artifactId) throw new Error("artifactId is required");
+    if (!isValidUuid(artifactId)) {
+      return errorResponse("Valid artifactId is required", 400, req);
+    }
 
     const LOVABLE_API_KEY = Deno.env.get("LOVABLE_API_KEY") || "";
 
@@ -23,9 +26,17 @@ Deno.serve(async (req) => {
       .from("agent_outputs")
       .select("*, agents(id, name, role, description, exclusive_authorities)")
       .eq("id", artifactId)
-      .single();
+      .maybeSingle();
 
-    if (artErr || !artifact) throw new Error("Artefato não encontrado");
+    if (artErr || !artifact) {
+      return notFoundOrForbiddenResponse("Artifact", req);
+    }
+
+    const denied = await requireOrgMembership(serviceClient, user.id, artifact.organization_id, {
+      allowedRoles: ["owner", "admin", "editor", "reviewer"],
+      req,
+    });
+    if (denied) return denied;
 
     // Check rework iteration count
     const { count: reworkCount } = await serviceClient

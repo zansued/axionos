@@ -1,5 +1,5 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
-import { corsHeaders } from "../_shared/cors.ts";
+import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 
 /**
  * Learning Recommendation Engine — Sprint 12 Learning Agents v1
@@ -20,15 +20,17 @@ interface Recommendation {
 }
 
 Deno.serve(async (req) => {
-  if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
+  const cors = handleCors(req);
+  if (cors) return cors;
 
   try {
-    const auth = req.headers.get("Authorization");
-    if (!auth) return new Response(JSON.stringify({ error: "No authorization" }), { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    const auth = await authenticateWithRateLimit(req, "learning-recommendation-engine");
+    if (auth instanceof Response) return auth;
+    const { user, serviceClient: sc } = auth;
 
-    const sc = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
     const { organization_id } = await req.json();
-    if (!organization_id) return new Response(JSON.stringify({ error: "organization_id required" }), { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    const denied = await requireOrgMembership(sc, user.id, organization_id, { req });
+    if (denied) return denied;
 
     const recommendations: Recommendation[] = [];
 
@@ -163,7 +165,7 @@ Deno.serve(async (req) => {
       metadata: { component: "recommendations", count: created, types: Object.fromEntries([...new Set(uniqueRecs.map((r) => r.recommendation_type))].map((t) => [t, uniqueRecs.filter((r) => r.recommendation_type === t).length])) },
     });
 
-    return new Response(JSON.stringify({
+    return jsonResponse({
       recommendations_created: created,
       by_type: {
         PROMPT_OPTIMIZATION: uniqueRecs.filter((r) => r.recommendation_type === "PROMPT_OPTIMIZATION").length,
@@ -171,11 +173,9 @@ Deno.serve(async (req) => {
         NEW_PREVENTION_RULE: uniqueRecs.filter((r) => r.recommendation_type === "NEW_PREVENTION_RULE").length,
         PIPELINE_CONFIGURATION_HINT: uniqueRecs.filter((r) => r.recommendation_type === "PIPELINE_CONFIGURATION_HINT").length,
       },
-    }), {
-      headers: { ...corsHeaders, "Content-Type": "application/json" },
-    });
+    }, 200, req);
   } catch (e: any) {
     console.error("Learning recommendation engine error:", e);
-    return new Response(JSON.stringify({ error: e.message }), { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    return errorResponse(e.message || "Unknown error", 500, req);
   }
 });

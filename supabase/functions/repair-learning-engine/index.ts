@@ -1,5 +1,5 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
-import { corsHeaders } from "../_shared/cors.ts";
+import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 
 /**
  * Repair Learning Engine — Sprint 12 Learning Agents v1
@@ -16,15 +16,17 @@ const MAX_WEIGHT = 3.0;
 const MIN_EVIDENCE = 3;
 
 Deno.serve(async (req) => {
-  if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
+  const cors = handleCors(req);
+  if (cors) return cors;
 
   try {
-    const auth = req.headers.get("Authorization");
-    if (!auth) return new Response(JSON.stringify({ error: "No authorization" }), { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    const auth = await authenticateWithRateLimit(req, "repair-learning-engine");
+    if (auth instanceof Response) return auth;
+    const { user, serviceClient: sc } = auth;
 
-    const sc = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
     const { organization_id, time_window_days = 30 } = await req.json();
-    if (!organization_id) return new Response(JSON.stringify({ error: "organization_id required" }), { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    const denied = await requireOrgMembership(sc, user.id, organization_id, { req });
+    if (denied) return denied;
 
     const since = new Date(Date.now() - time_window_days * 86400000).toISOString();
 
@@ -90,7 +92,8 @@ Deno.serve(async (req) => {
             evidence_ids: stats.evidenceIds.slice(0, 20),
             adjusted_at: new Date().toISOString(),
           })
-          .eq("id", existing.id);
+          .eq("id", existing.id)
+          .eq("organization_id", organization_id);
       } else {
         await sc.from("repair_strategy_weights").insert({
           organization_id,
@@ -125,15 +128,13 @@ Deno.serve(async (req) => {
       });
     }
 
-    return new Response(JSON.stringify({
+    return jsonResponse({
       adjustments_made: adjustmentsCount,
       strategies_evaluated: strategyStats.size,
       changes: adjustmentLog,
-    }), {
-      headers: { ...corsHeaders, "Content-Type": "application/json" },
-    });
+    }, 200, req);
   } catch (e: any) {
     console.error("Repair learning engine error:", e);
-    return new Response(JSON.stringify({ error: e.message }), { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    return errorResponse(e.message || "Unknown error", 500, req);
   }
 });

@@ -1,4 +1,4 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -9,13 +9,16 @@ const corsHeaders = {
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
+  const auth = await authenticateWithRateLimit(req, "institutional-memory-constitution");
+  if (auth instanceof Response) return auth;
+
   try {
-    const supabase = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
-    );
+    const supabase = auth.serviceClient;
 
     const { action, organization_id, constitution_id, memory_asset_id, class_id } = await req.json();
+
+    const denied = await requireOrgMembership(supabase, auth.user.id, organization_id, { req });
+    if (denied) return denied;
     const json = (d: any) => new Response(JSON.stringify(d), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
 
     if (action === "overview") {
@@ -124,14 +127,14 @@ Deno.serve(async (req) => {
 
     if (action === "explain" && memory_asset_id) {
       const [{ data: asset }, { data: paths }, { data: losses }] = await Promise.all([
-        supabase.from("institutional_memory_assets").select("*").eq("id", memory_asset_id).single(),
-        supabase.from("memory_reconstruction_paths").select("*").eq("memory_asset_id", memory_asset_id),
-        supabase.from("memory_loss_events").select("*").eq("memory_asset_id", memory_asset_id),
+        supabase.from("institutional_memory_assets").select("*").eq("id", memory_asset_id).eq("organization_id", organization_id).single(),
+        supabase.from("memory_reconstruction_paths").select("*").eq("memory_asset_id", memory_asset_id).eq("organization_id", organization_id),
+        supabase.from("memory_loss_events").select("*").eq("memory_asset_id", memory_asset_id).eq("organization_id", organization_id),
       ]);
 
       let memoryClass = null;
       if (asset?.memory_class_id) {
-        const { data: cls } = await supabase.from("memory_asset_classes").select("*").eq("id", asset.memory_class_id).single();
+        const { data: cls } = await supabase.from("memory_asset_classes").select("*").eq("id", asset.memory_class_id).eq("organization_id", organization_id).single();
         memoryClass = cls;
       }
 

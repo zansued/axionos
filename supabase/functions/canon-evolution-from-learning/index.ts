@@ -1,5 +1,5 @@
 // Using built-in Deno.serve
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 import { generateProposalsFromSignals } from "../_shared/canon-evolution/canon-evolution-proposal-generator.ts";
 import { aggregateSignals, filterWeakGroups } from "../_shared/canon-evolution/canon-evolution-aggregation.ts";
 import { routeProposal, summarizeProposals } from "../_shared/canon-evolution/canon-evolution-routing.ts";
@@ -12,11 +12,11 @@ Deno.serve(async (req) => {
 
   const corsHeaders = getCorsHeaders(req);
 
+  const auth = await authenticateWithRateLimit(req, "canon-evolution-from-learning");
+  if (auth instanceof Response) return auth;
+
   try {
-    const supabase = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
-    );
+    const supabase = auth.serviceClient;
 
     const { action, organizationId, ...params } = await req.json();
     if (!organizationId) {
@@ -24,6 +24,9 @@ Deno.serve(async (req) => {
         status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }
+
+    const denied = await requireOrgMembership(supabase, auth.user.id, organizationId, { req });
+    if (denied) return denied;
 
     const json = (d: unknown, s = 200) =>
       new Response(JSON.stringify(d), { status: s, headers: { ...corsHeaders, "Content-Type": "application/json" } });
@@ -139,6 +142,7 @@ Deno.serve(async (req) => {
           const { data: sigs } = await supabase
             .from("learning_signals")
             .select("*")
+            .eq("organization_id", organizationId)
             .in("id", data.related_learning_signal_ids)
             .limit(50);
           linkedSignals = sigs || [];
@@ -175,7 +179,8 @@ Deno.serve(async (req) => {
         const { error } = await supabase
           .from("canon_learning_evolution_proposals")
           .update(updateFields)
-          .eq("id", proposalId);
+          .eq("id", proposalId)
+          .eq("organization_id", organizationId);
         if (error) throw error;
 
         return json({

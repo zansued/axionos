@@ -1,6 +1,8 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
-import { checkRateLimit } from "../_shared/rate-limit.ts";
 import { enforceUsageLimits } from "../_shared/usage-limit-enforcer.ts";
+import { handleCors, errorResponse, notFoundOrForbiddenResponse } from "../_shared/cors.ts";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
+import { assertSafeExternalUrl, isValidUuid } from "../_shared/url-safety.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -95,58 +97,41 @@ function pickAgent(description: string, agentsByRole: Record<string, any>, fallb
 }
 
 Deno.serve(async (req) => {
-  if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
+  const cors = handleCors(req);
+  if (cors) return cors;
 
   try {
-    const authHeader = req.headers.get("Authorization");
-    if (!authHeader?.startsWith("Bearer ")) {
-      return new Response(JSON.stringify({ error: "Unauthorized" }), {
-        status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-
-    const serviceClient = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
-    const userClient = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_ANON_KEY")!, {
-      global: { headers: { Authorization: authHeader } },
-    });
-
-    const { data: { user }, error: userError } = await userClient.auth.getUser();
-    if (userError || !user) {
-      return new Response(JSON.stringify({ error: "Unauthorized" }), {
-        status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-
-    const { allowed } = await checkRateLimit(user.id, "run-initiative-pipeline");
-    if (!allowed) {
-      return new Response(JSON.stringify({ error: "Rate limit exceeded" }), {
-        status: 429, headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
+    const auth = await authenticateWithRateLimit(req, "run-initiative-pipeline");
+    if (auth instanceof Response) return auth;
+    const { user, serviceClient } = auth;
 
     const reqBody = await req.json();
     const { initiativeId, stage, comment, github_token, owner, repo, base_branch, modification } = reqBody;
-    if (!initiativeId || !stage) throw new Error("initiativeId and stage are required");
+    if (!isValidUuid(initiativeId) || !stage) {
+      return errorResponse("Valid initiativeId and stage are required", 400, req);
+    }
 
-    const LOVABLE_API_KEY = Deno.env.get("LOVABLE_API_KEY");
-    if (!LOVABLE_API_KEY) throw new Error("LOVABLE_API_KEY not configured");
+    const LOVABLE_API_KEY =
+      Deno.env.get("OPENAI_API_KEY") ||
+      Deno.env.get("DEEPSEEK_API_KEY") ||
+      Deno.env.get("LOVABLE_API_KEY") ||
+      "";
+    if (!LOVABLE_API_KEY) {
+      throw new Error("No AI provider API key configured (OPENAI_API_KEY, DEEPSEEK_API_KEY, or LOVABLE_API_KEY)");
+    }
 
     const { data: initiative, error: initErr } = await serviceClient
-      .from("initiatives").select("*").eq("id", initiativeId).single();
-    if (initErr || !initiative) throw new Error("Initiative not found");
-
-    // Org validation — Sprint 197: verify user belongs to initiative's org
-    const { data: memberCheck } = await serviceClient
-      .from("organization_members")
-      .select("role")
-      .eq("organization_id", initiative.organization_id)
-      .eq("user_id", user.id)
-      .single();
-    if (!memberCheck) {
-      return new Response(JSON.stringify({ error: "Not a member of this organization" }), {
-        status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+      .from("initiatives").select("*").eq("id", initiativeId).maybeSingle();
+    if (initErr || !initiative) {
+      return notFoundOrForbiddenResponse("Initiative", req);
     }
+
+    // Org validation + RBAC (service_role / SYSTEM_USER_ID exempted by requireOrgMembership)
+    const denied = await requireOrgMembership(serviceClient, user.id, initiative.organization_id, {
+      allowedRoles: ["owner", "admin", "editor"],
+      req,
+    });
+    if (denied) return denied;
 
     // ── Usage limit enforcement ──
     const usageCheck = await enforceUsageLimits(serviceClient, initiative.organization_id);
@@ -216,7 +201,8 @@ Deno.serve(async (req) => {
 
           if (firecrawlApiKey) {
             try {
-              console.log("Scraping reference URL:", initiative.reference_url, "via", selfHostedUrl ? "self-hosted" : "cloud");
+              const safeReferenceUrl = assertSafeExternalUrl(initiative.reference_url).toString();
+              console.log("Scraping reference URL:", safeReferenceUrl, "via", selfHostedUrl ? "self-hosted" : "cloud");
               const scrapeResp = await fetch(`${firecrawlBaseUrl}/v1/scrape`, {
                 method: "POST",
                 headers: {
@@ -224,7 +210,7 @@ Deno.serve(async (req) => {
                   "Content-Type": "application/json",
                 },
                 body: JSON.stringify({
-                  url: initiative.reference_url,
+                  url: safeReferenceUrl,
                   formats: ["markdown"],
                   onlyMainContent: true,
                 }),

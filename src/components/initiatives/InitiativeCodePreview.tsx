@@ -180,12 +180,12 @@ export function InitiativeCodePreview({ initiativeId, organizationId }: Initiati
   const { data: gitConnections = [] } = useQuery({
     queryKey: ["git-connections", organizationId],
     queryFn: async () => {
-      const { data } = await supabase
-        .from("git_connections")
-        .select("id, repo_owner, repo_name, default_branch")
+      const { data } = await (supabase as any)
+        .from("git_connections_safe")
+        .select("id, repo_owner, repo_name, default_branch, has_token, status, provider, workspace_id, created_at")
         .eq("organization_id", organizationId)
         .eq("status", "active");
-      return (data || []) as Array<{ id: string; repo_owner: string; repo_name: string; default_branch: string }>;
+      return (data || []) as Array<{ id: string; repo_owner: string; repo_name: string; default_branch: string; has_token?: boolean }>;
     },
     enabled: !!organizationId,
   });

@@ -69,7 +69,7 @@ export function computeExperimentStatus(
   // Auto-stop if variant is consistently harmful
   const variantOutcomes = outcomes.filter(o => o.applied_mode === "variant");
   const harmfulVariant = variantOutcomes.filter(o => o.outcome_status === "harmful").length;
-  const harmfulRate = variantOutcomes.length > 5 ? harmfulVariant / variantOutcomes.length : 0;
+  const harmfulRate = variantOutcomes.length >= 5 ? harmfulVariant / variantOutcomes.length : 0;
   const can_continue = !cap_reached && harmfulRate < 0.3;
 
   return { total_assignments: total, baseline_count, variant_count, cap_reached, can_continue };

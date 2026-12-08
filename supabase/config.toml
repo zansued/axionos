@@ -438,9 +438,6 @@ verify_jwt = false
 [functions.error-pattern-library-engine]
 verify_jwt = false
 
-[functions.repair-intelligence-archive]
-verify_jwt = false
-
 [functions.repair-learning-engine]
 verify_jwt = false
 
@@ -710,4 +707,43 @@ verify_jwt = false
 verify_jwt = false
 
 [functions.ecosystem-simulation-sandbox-engine]
+verify_jwt = false
+
+[functions.artifact-web-fix]
+verify_jwt = false
+
+[functions.canon-confidence-recalibration]
+verify_jwt = false
+
+[functions.discovery-architecture]
+verify_jwt = false
+
+[functions.execution-policy-portfolio-engine]
+verify_jwt = false
+
+[functions.health-check]
+verify_jwt = false
+
+[functions.initiative-stall-recovery]
+verify_jwt = false
+
+[functions.nervous-system-engine]
+verify_jwt = false
+
+[functions.observability-bootstrap]
+verify_jwt = false
+
+[functions.pipeline-build-check]
+verify_jwt = false
+
+[functions.pipeline-health-metrics]
+verify_jwt = false
+
+[functions.pipeline-reconciler]
+verify_jwt = false
+
+[functions.sovereign-capabilities-engine]
+verify_jwt = false
+
+[functions.subscription-webhook]
 verify_jwt = false

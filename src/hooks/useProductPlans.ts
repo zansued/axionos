@@ -60,24 +60,19 @@ export function useProductPlans() {
     enabled: !!currentOrg,
   });
 
+  // Client-side direct upserts to billing_accounts are blocked by RLS (Phase 0).
+  // Plan upgrades are processed strictly via server-side Stripe checkout/webhook.
   const selectPlan = useMutation({
-    mutationFn: async (planId: string) => {
-      if (!currentOrg) throw new Error("No org");
-      const { error } = await (supabase as any)
-        .from("billing_accounts")
-        .upsert({
-          organization_id: currentOrg.id,
-          plan_id: planId,
-          billing_status: "active",
-        }, { onConflict: "organization_id" });
-      if (error) throw error;
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["billing-account"] });
-      toast({ title: "Plano atualizado", description: "Seu plano foi atualizado com sucesso." });
+    mutationFn: async (_planId: string) => {
+      throw new Error(
+        "A troca de plano requer checkout seguro via Stripe (em breve). Entre em contato com o suporte para upgrade."
+      );
     },
     onError: (err: any) => {
-      toast({ title: "Erro", description: err.message, variant: "destructive" });
+      toast({
+        title: "Checkout em breve",
+        description: err.message,
+      });
     },
   });
 

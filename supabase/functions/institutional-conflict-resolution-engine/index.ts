@@ -1,4 +1,4 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -11,13 +11,16 @@ Deno.serve(async (req) => {
     return new Response(null, { headers: corsHeaders });
   }
 
+  const auth = await authenticateWithRateLimit(req, "institutional-conflict-resolution-engine");
+  if (auth instanceof Response) return auth;
+
   try {
-    const supabase = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!
-    );
+    const supabase = auth.serviceClient;
 
     const { action, organization_id, ...params } = await req.json();
+
+    const denied = await requireOrgMembership(supabase, auth.user.id, organization_id, { req });
+    if (denied) return denied;
 
     switch (action) {
       case "overview": {
@@ -103,7 +106,7 @@ Deno.serve(async (req) => {
           return new Response(JSON.stringify({ error: "Invalid triage status" }), { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } });
         }
 
-        await supabase.from("institutional_conflicts").update({ status: new_status, updated_at: new Date().toISOString() }).eq("id", conflict_id);
+        await supabase.from("institutional_conflicts").update({ status: new_status, updated_at: new Date().toISOString() }).eq("id", conflict_id).eq("organization_id", organization_id);
         await supabase.from("conflict_resolution_events").insert({
           conflict_id,
           organization_id,
@@ -119,10 +122,10 @@ Deno.serve(async (req) => {
         const { conflict_id } = params;
 
         const [conflictRes, evidenceRes, pathsRes, eventsRes] = await Promise.all([
-          supabase.from("institutional_conflicts").select("*").eq("id", conflict_id).single(),
+          supabase.from("institutional_conflicts").select("*").eq("id", conflict_id).eq("organization_id", organization_id).single(),
           supabase.from("conflict_evidence_records").select("*").eq("conflict_id", conflict_id),
-          supabase.from("conflict_resolution_paths").select("*").eq("conflict_id", conflict_id),
-          supabase.from("conflict_resolution_events").select("*").eq("conflict_id", conflict_id).order("created_at", { ascending: false }),
+          supabase.from("conflict_resolution_paths").select("*").eq("conflict_id", conflict_id).eq("organization_id", organization_id),
+          supabase.from("conflict_resolution_events").select("*").eq("conflict_id", conflict_id).eq("organization_id", organization_id).order("created_at", { ascending: false }),
         ]);
 
         if (conflictRes.error) throw conflictRes.error;
@@ -148,7 +151,7 @@ Deno.serve(async (req) => {
       case "resolution_paths": {
         const { conflict_id } = params;
 
-        const { data: conflict } = await supabase.from("institutional_conflicts").select("*").eq("id", conflict_id).single();
+        const { data: conflict } = await supabase.from("institutional_conflicts").select("*").eq("id", conflict_id).eq("organization_id", organization_id).single();
         if (!conflict) {
           return new Response(JSON.stringify({ error: "Conflict not found" }), { status: 404, headers: { ...corsHeaders, "Content-Type": "application/json" } });
         }
@@ -197,7 +200,7 @@ Deno.serve(async (req) => {
       case "resolve": {
         const { conflict_id, resolution_summary, resolution_path_type } = params;
 
-        await supabase.from("institutional_conflicts").update({ status: "resolved", updated_at: new Date().toISOString() }).eq("id", conflict_id);
+        await supabase.from("institutional_conflicts").update({ status: "resolved", updated_at: new Date().toISOString() }).eq("id", conflict_id).eq("organization_id", organization_id);
         await supabase.from("conflict_resolution_events").insert({
           conflict_id,
           organization_id,
@@ -213,7 +216,7 @@ Deno.serve(async (req) => {
       case "escalate": {
         const { conflict_id, escalation_reason } = params;
 
-        await supabase.from("institutional_conflicts").update({ status: "escalated", updated_at: new Date().toISOString() }).eq("id", conflict_id);
+        await supabase.from("institutional_conflicts").update({ status: "escalated", updated_at: new Date().toISOString() }).eq("id", conflict_id).eq("organization_id", organization_id);
         await supabase.from("conflict_resolution_events").insert({
           conflict_id,
           organization_id,
@@ -229,8 +232,8 @@ Deno.serve(async (req) => {
         const { conflict_id } = params;
 
         const [conflictRes, pathsRes] = await Promise.all([
-          supabase.from("institutional_conflicts").select("*").eq("id", conflict_id).single(),
-          supabase.from("conflict_resolution_paths").select("*").eq("conflict_id", conflict_id),
+          supabase.from("institutional_conflicts").select("*").eq("id", conflict_id).eq("organization_id", organization_id).single(),
+          supabase.from("conflict_resolution_paths").select("*").eq("conflict_id", conflict_id).eq("organization_id", organization_id),
         ]);
 
         const conflict = conflictRes.data;

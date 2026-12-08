@@ -22,7 +22,7 @@ interface GitConnection {
   repo_owner: string;
   repo_name: string;
   default_branch: string;
-  github_token: string | null;
+  has_token: boolean;
   status: string;
   provider: string;
   workspace_id: string;
@@ -99,12 +99,12 @@ export default function Connections() {
   };
 
   const { data: gitConnections = [], isLoading: gitLoading } = useQuery({
-    queryKey: ["git-connections-page", currentOrg?.id],
+    queryKey: ["git-connections", currentOrg?.id],
     queryFn: async () => {
       if (!currentOrg) return [];
-      const { data, error } = await supabase
-        .from("git_connections")
-        .select("*")
+      const { data, error } = await (supabase as any)
+        .from("git_connections_safe")
+        .select("id, repo_owner, repo_name, default_branch, has_token, status, provider, workspace_id, created_at")
         .eq("organization_id", currentOrg.id)
         .order("created_at", { ascending: false });
       if (error) throw error;
@@ -146,7 +146,7 @@ export default function Connections() {
     },
     onSuccess: () => {
       toast.success("Conexão Git adicionada!");
-      queryClient.invalidateQueries({ queryKey: ["git-connections-page"] });
+      queryClient.invalidateQueries({ queryKey: ["git-connections"] });
       setAddGitOpen(false);
       setGitForm({ repo_owner: "", repo_name: "", default_branch: "main", github_token: "" });
     },
@@ -184,7 +184,7 @@ export default function Connections() {
     },
     onSuccess: () => {
       toast.success("Conexão removida");
-      queryClient.invalidateQueries({ queryKey: ["git-connections-page"] });
+      queryClient.invalidateQueries({ queryKey: ["git-connections"] });
     },
     onError: (e: any) => toast.error(e.message || "Erro ao remover"),
   });
@@ -292,7 +292,7 @@ export default function Connections() {
                     </CardHeader>
                     <CardContent className="space-y-3">
                       <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                        <span>Token: {conn.github_token ? "••••••••" : "Não configurado"}</span>
+                        <span>Token: {conn.has_token ? "•••••••• (armazenado no servidor)" : "Não configurado"}</span>
                       </div>
                       <div className="flex items-center gap-2">
                         <a

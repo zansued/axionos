@@ -1,4 +1,4 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -10,17 +10,20 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS")
     return new Response(null, { headers: corsHeaders });
 
+  const auth = await authenticateWithRateLimit(req, "adaptive-resource-router");
+  if (auth instanceof Response) return auth;
+
   try {
-    const supabase = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!
-    );
+    const supabase = auth.serviceClient;
 
     const body = await req.json();
     const { action, organization_id, ...params } = body;
 
     if (!organization_id)
       return json({ error: "organization_id required" }, corsHeaders, 400);
+
+    const denied = await requireOrgMembership(supabase, auth.user.id, organization_id, { req });
+    if (denied) return denied;
 
     switch (action) {
       case "compute_routing_profile":
@@ -184,7 +187,8 @@ async function upsertProfile(supabase: any, orgId: string, decision: RoutingDeci
     await supabase
       .from("adaptive_routing_profiles")
       .update(row)
-      .eq("profile_id", existing.profile_id);
+      .eq("profile_id", existing.profile_id)
+      .eq("organization_id", orgId);
   } else {
     await supabase.from("adaptive_routing_profiles").insert({
       organization_id: orgId,

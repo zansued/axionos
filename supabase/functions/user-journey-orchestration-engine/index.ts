@@ -1,4 +1,4 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 import { mapInternalStageToVisible, calculateJourneyProgress, getDefaultJourneyModel } from "../_shared/user-journey-orchestration/user-journey-model-manager.ts";
 import { computeJourneyInstanceState } from "../_shared/user-journey-orchestration/user-journey-instance-orchestrator.ts";
 import { evaluateTransition, getBlockedTransitions } from "../_shared/user-journey-orchestration/journey-transition-engine.ts";
@@ -17,17 +17,20 @@ const corsHeaders = {
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
+  const auth = await authenticateWithRateLimit(req, "user-journey-orchestration-engine");
+  if (auth instanceof Response) return auth;
+
   try {
-    const supabase = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
-    );
+    const supabase = auth.serviceClient;
 
     const { action, organization_id, initiative_id } = await req.json();
 
     if (!organization_id) {
       return new Response(JSON.stringify({ error: "organization_id required" }), { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } });
     }
+
+    const denied = await requireOrgMembership(supabase, auth.user.id, organization_id, { req });
+    if (denied) return denied;
 
     let result: any;
 
@@ -99,6 +102,7 @@ Deno.serve(async (req) => {
             .from("agent_outputs")
             .select("id")
             .eq("initiative_id", init.id)
+            .eq("organization_id", organization_id)
             .limit(100);
 
           const artifactCount = outputs?.length || 0;
@@ -128,7 +132,7 @@ Deno.serve(async (req) => {
               orchestration_health_score: state.orchestration_health_score,
               journey_friction_score: state.journey_friction_score,
               updated_at: new Date().toISOString(),
-            }).eq("id", existing.id);
+            }).eq("id", existing.id).eq("organization_id", organization_id);
           } else {
             await supabase.from("user_journey_instances").insert({
               organization_id,
@@ -240,6 +244,7 @@ Deno.serve(async (req) => {
           .from("initiatives")
           .select("deploy_url, repo_url, build_status, stage_status")
           .eq("id", initiative_id)
+          .eq("organization_id", organization_id)
           .maybeSingle();
 
         const deployVis = init ? computeDeploymentVisibility(init) : null;

@@ -29,15 +29,15 @@ const EMBEDDING_DIM = 768;
 const SIMILARITY_THRESHOLD = 0.92;
 
 /**
- * Generate a deterministic hash for a prompt string.
+ * Generate a collision-resistant SHA-256 hash for a prompt string.
  */
-function hashPrompt(text: string): string {
-  let hash = 0;
-  for (let i = 0; i < text.length; i++) {
-    const char = text.charCodeAt(i);
-    hash = ((hash << 5) - hash + char) & 0xffffffff;
-  }
-  return `ph_${(hash >>> 0).toString(36)}`;
+async function hashPrompt(text: string): Promise<string> {
+  const data = new TextEncoder().encode(text);
+  const digest = await crypto.subtle.digest("SHA-256", data);
+  const hex = Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  return `sha256_${hex}`;
 }
 
 /**
@@ -129,27 +129,32 @@ export async function lookupCache(
   orgId?: string,
   threshold = SIMILARITY_THRESHOLD,
 ): Promise<CacheResult> {
-  const promptHash = hashPrompt(prompt);
-  const embedding = await generatePromptEmbedding(prompt, apiKey);
-  const vectorStr = `[${embedding.join(",")}]`;
+  // Never serve or cross-pollinate cached LLM outputs without explicit tenant scoping
+  if (!orgId) {
+    return { hit: false, promptHash: "", embedding: [] };
+  }
 
+  const promptHash = await hashPrompt(prompt);
   const client = getServiceClient();
 
-  // First try exact hash match (fastest)
+  // First try tenant-scoped exact hash match (before paying for embedding generation)
   const { data: exactMatch } = await client
     .from("ai_prompt_cache")
-    .select("id, response, model_used, tokens_saved")
+    .select("id, response, model_used, tokens_saved, hit_count")
+    .eq("organization_id", orgId)
+    .eq("stage", stage)
     .eq("prompt_hash", promptHash)
     .gt("expires_at", new Date().toISOString())
     .limit(1)
-    .single();
+    .maybeSingle();
 
   if (exactMatch) {
-    // Bump hit count
+    const nextHits = (typeof exactMatch.hit_count === "number" ? exactMatch.hit_count : 0) + 1;
     await client
       .from("ai_prompt_cache")
-      .update({ hit_count: (exactMatch as any).hit_count + 1 } as any)
-      .eq("id", exactMatch.id);
+      .update({ hit_count: nextHits } as any)
+      .eq("id", exactMatch.id)
+      .eq("organization_id", orgId);
 
     return {
       hit: true,
@@ -160,22 +165,32 @@ export async function lookupCache(
     };
   }
 
-  // Vector similarity search
+  const embedding = await generatePromptEmbedding(prompt, apiKey);
+  const vectorStr = `[${embedding.join(",")}]`;
+
+  // Tenant-scoped vector similarity search
   const { data: matches } = await client.rpc("match_prompt_cache", {
     query_embedding: vectorStr,
     match_threshold: threshold,
     match_stage: stage,
-    match_org_id: orgId || null,
+    match_org_id: orgId,
   });
 
   if (matches && matches.length > 0) {
     const best = matches[0];
+    const { data: row } = await client
+      .from("ai_prompt_cache")
+      .select("hit_count")
+      .eq("id", best.id)
+      .eq("organization_id", orgId)
+      .maybeSingle();
+    const nextHits = (typeof row?.hit_count === "number" ? row.hit_count : 0) + 1;
 
-    // Bump hit count
     await client
       .from("ai_prompt_cache")
-      .update({ hit_count: (best as any).hit_count + 1 } as any)
-      .eq("id", best.id);
+      .update({ hit_count: nextHits } as any)
+      .eq("id", best.id)
+      .eq("organization_id", orgId);
 
     return {
       hit: true,
@@ -190,7 +205,7 @@ export async function lookupCache(
 }
 
 /**
- * Store a response in the semantic cache.
+ * Store a response in the semantic cache (requires explicit orgId for tenant isolation).
  */
 export async function storeInCache(
   promptHash: string,
@@ -202,6 +217,7 @@ export async function storeInCache(
   orgId?: string,
   initiativeId?: string,
 ): Promise<void> {
+  if (!orgId || !promptHash || !embedding.length) return;
   const client = getServiceClient();
   const vectorStr = `[${embedding.join(",")}]`;
 

@@ -1,4 +1,5 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
+import { isValidUuid } from "../_shared/url-safety.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -9,14 +10,16 @@ const corsHeaders = {
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
+  const auth = await authenticateWithRateLimit(req, "resilience-continuity-governance");
+  if (auth instanceof Response) return auth;
+
   try {
-    const supabase = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
-    );
+    const supabase = auth.serviceClient;
 
     const { action, organization_id, domain, asset_id, plan_id } = await req.json();
-    const json = (d: any) => new Response(JSON.stringify(d), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    const denied = await requireOrgMembership(supabase, auth.user.id, organization_id, { req });
+    if (denied) return denied;
+    const json = (d: any, status = 200) => new Response(JSON.stringify(d), { status, headers: { ...corsHeaders, "Content-Type": "application/json" } });
 
     if (action === "overview") {
       const [assets, deps, assessments, plans, incidents] = await Promise.all([
@@ -59,7 +62,10 @@ Deno.serve(async (req) => {
 
     if (action === "dependencies") {
       let q = supabase.from("continuity_dependencies").select("*").eq("organization_id", organization_id);
-      if (asset_id) q = q.or(`asset_id.eq.${asset_id},depends_on_asset_id.eq.${asset_id}`);
+      if (asset_id) {
+        if (!isValidUuid(asset_id)) return json({ error: "Valid asset_id required" }, 400);
+        q = q.or(`asset_id.eq.${asset_id},depends_on_asset_id.eq.${asset_id}`);
+      }
       const { data } = await q;
       return json({ dependencies: data });
     }
@@ -107,13 +113,14 @@ Deno.serve(async (req) => {
 
     if (action === "explain" && (asset_id || plan_id)) {
       if (asset_id) {
+        if (!isValidUuid(asset_id)) return json({ error: "Valid asset_id required" }, 400);
         const [{ data: asset }, { data: deps }] = await Promise.all([
-          supabase.from("continuity_assets").select("*").eq("id", asset_id).single(),
-          supabase.from("continuity_dependencies").select("*").or(`asset_id.eq.${asset_id},depends_on_asset_id.eq.${asset_id}`),
+          supabase.from("continuity_assets").select("*").eq("id", asset_id).eq("organization_id", organization_id).single(),
+          supabase.from("continuity_dependencies").select("*").eq("organization_id", organization_id).or(`asset_id.eq.${asset_id},depends_on_asset_id.eq.${asset_id}`),
         ]);
         return json({ asset, dependencies: deps });
       }
-      const { data: plan } = await supabase.from("continuity_plans").select("*").eq("id", plan_id).single();
+      const { data: plan } = await supabase.from("continuity_plans").select("*").eq("id", plan_id).eq("organization_id", organization_id).single();
       return json({ plan });
     }
 

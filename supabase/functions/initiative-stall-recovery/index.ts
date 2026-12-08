@@ -13,8 +13,8 @@
  * - Does NOT retry initiatives in terminal states (completed, archived, failed, draft)
  */
 
-import { createClient } from "npm:@supabase/supabase-js@2";
-import { corsHeaders, handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
+import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
+import { requireCronOrServiceRole } from "../_shared/auth.ts";
 
 const STALL_THRESHOLD_HOURS = 48;
 const MAX_AUTO_RETRIES = 2;
@@ -54,23 +54,13 @@ Deno.serve(async (req) => {
   if (cors) return cors;
 
   try {
-    // Auth: accept cron secret or service role key
-    const authHeader = req.headers.get("Authorization");
-    const cronSecret = Deno.env.get("CRON_SECRET");
+    // Auth: strictly require CRON_SECRET header or service_role key (never accept anon key)
+    const auth = requireCronOrServiceRole(req);
+    if (auth instanceof Response) return auth;
+    const { serviceClient } = auth;
+
     const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
     const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-
-    // Validate caller
-    const token = authHeader?.replace("Bearer ", "") || "";
-    const isCron = req.headers.get("x-cron-secret") === cronSecret;
-    const isServiceRole = token === serviceRoleKey;
-    const isApiKey = authHeader?.includes(Deno.env.get("SUPABASE_ANON_KEY") || "__none__");
-
-    if (!isCron && !isServiceRole && !isApiKey) {
-      return errorResponse("Unauthorized", 401);
-    }
-
-    const serviceClient = createClient(supabaseUrl, serviceRoleKey);
 
     // Find stalled initiatives
     const thresholdDate = new Date(Date.now() - STALL_THRESHOLD_HOURS * 60 * 60 * 1000).toISOString();
@@ -85,11 +75,11 @@ Deno.serve(async (req) => {
 
     if (queryErr) {
       console.error("[StallRecovery] Query error:", queryErr);
-      return errorResponse("Failed to query stalled initiatives", 500);
+      return errorResponse("Failed to query stalled initiatives", 500, req);
     }
 
     if (!stalledInitiatives || stalledInitiatives.length === 0) {
-      return jsonResponse({ message: "No stalled initiatives found", recovered: 0 });
+      return jsonResponse({ message: "No stalled initiatives found", recovered: 0 }, 200, req);
     }
 
     console.log(`[StallRecovery] Found ${stalledInitiatives.length} stalled initiatives`);
@@ -218,10 +208,10 @@ Deno.serve(async (req) => {
       recovered,
       escalated,
       results,
-    });
+    }, 200, req);
 
   } catch (error) {
     console.error("[StallRecovery] Critical error:", error);
-    return errorResponse("Internal error", 500);
+    return errorResponse("Internal error", 500, req);
   }
 });

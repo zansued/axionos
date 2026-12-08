@@ -14,8 +14,8 @@
  * Full traceability via confidence_recalibration_log + ledger
  */
 
-import { createClient } from "npm:@supabase/supabase-js@2";
-import { getCorsHeaders, handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
+import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
 
 const CONFIDENCE_MIN = 0.05;
 const CONFIDENCE_MAX = 0.95;
@@ -102,10 +102,11 @@ Deno.serve(async (req) => {
   const corsResp = handleCors(req);
   if (corsResp) return corsResp;
 
+  const auth = await authenticateWithRateLimit(req, "canon-confidence-recalibration");
+  if (auth instanceof Response) return auth;
+
   try {
-    const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-    const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-    const sb = createClient(supabaseUrl, serviceKey);
+    const sb = auth.serviceClient;
 
     const body = await req.json().catch(() => ({}));
     const { organization_id, triggered_by = "api", dry_run = false } = body;
@@ -113,6 +114,9 @@ Deno.serve(async (req) => {
     if (!organization_id) {
       return errorResponse("organization_id required", 400, req);
     }
+
+    const denied = await requireOrgMembership(sb, auth.user.id, organization_id, { req });
+    if (denied) return denied;
 
     const startTime = Date.now();
     const lookbackDate = new Date(Date.now() - LOOKBACK_DAYS * 24 * 60 * 60 * 1000).toISOString();
@@ -236,7 +240,7 @@ Deno.serve(async (req) => {
         await sb.from("canon_entries").update({
           confidence_score: newConf,
           last_reviewed_at: new Date().toISOString(),
-        }).eq("id", entry.id);
+        }).eq("id", entry.id).eq("organization_id", organization_id);
 
         // Log to recalibration log
         await sb.from("confidence_recalibration_log").insert({

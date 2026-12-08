@@ -1,4 +1,5 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
+import { isValidUuid } from "../_shared/url-safety.ts";
 import { normalizeCanonEntry } from "../_shared/canon-stewardship/canon-normalizer.ts";
 import { detectDuplicates } from "../_shared/canon-stewardship/canon-duplicate-detector.ts";
 import { analyzeConflicts } from "../_shared/canon-stewardship/canon-conflict-analyzer.ts";
@@ -17,12 +18,15 @@ const json = (data: unknown, status = 200) =>
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
+  const auth = await authenticateWithRateLimit(req, "canon-stewardship");
+  if (auth instanceof Response) return auth;
+
   try {
-    const supabase = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!
-    );
+    const supabase = auth.serviceClient;
     const { action, organization_id, payload } = await req.json();
+
+    const denied = await requireOrgMembership(supabase, auth.user.id, organization_id, { req });
+    if (denied) return denied;
 
     switch (action) {
       // ── Normalize ──
@@ -88,7 +92,7 @@ Deno.serve(async (req) => {
           resolution_notes: resolution_notes || "",
           resolved_by,
           updated_at: new Date().toISOString(),
-        }).eq("id", id);
+        }).eq("id", id).eq("organization_id", organization_id);
         if (error) throw error;
         return json({ success: true });
       }
@@ -109,7 +113,7 @@ Deno.serve(async (req) => {
             lifecycle_status: "approved",
             reviewed_by: payload.reviewer_id,
             updated_at: new Date().toISOString(),
-          }).eq("id", payload.entry_id);
+          }).eq("id", payload.entry_id).eq("organization_id", organization_id);
 
           await supabase.from("canon_entry_status_history").insert({
             entry_id: payload.entry_id, organization_id,
@@ -122,7 +126,7 @@ Deno.serve(async (req) => {
             approval_status: "rejected",
             reviewed_by: payload.reviewer_id,
             updated_at: new Date().toISOString(),
-          }).eq("id", payload.entry_id);
+          }).eq("id", payload.entry_id).eq("organization_id", organization_id);
         }
 
         return json({ success: true });
@@ -150,7 +154,7 @@ Deno.serve(async (req) => {
           lifecycle_status: "superseded",
           superseded_by: payload.successor_id,
           updated_at: new Date().toISOString(),
-        }).eq("id", payload.predecessor_id);
+        }).eq("id", payload.predecessor_id).eq("organization_id", organization_id);
 
         await supabase.from("canon_entry_status_history").insert({
           entry_id: payload.predecessor_id, organization_id,
@@ -181,7 +185,7 @@ Deno.serve(async (req) => {
           lifecycle_status: "deprecated",
           deprecation_reason: payload.reason,
           updated_at: new Date().toISOString(),
-        }).eq("id", payload.entry_id);
+        }).eq("id", payload.entry_id).eq("organization_id", organization_id);
 
         await supabase.from("canon_entry_status_history").insert({
           entry_id: payload.entry_id, organization_id,
@@ -216,11 +220,14 @@ Deno.serve(async (req) => {
 
       // ── Entry Detail ──
       case "get_entry_detail": {
-        const { data: entry, error } = await supabase.from("canon_entries").select("*").eq("id", payload.id).single();
+        if (!isValidUuid(payload?.id)) {
+          return json({ error: "Valid entry id required" }, 400);
+        }
+        const { data: entry, error } = await supabase.from("canon_entries").select("*").eq("id", payload.id).eq("organization_id", organization_id).single();
         if (error) throw error;
         const { data: versions } = await supabase.from("canon_entry_versions").select("*").eq("entry_id", payload.id).order("version_number", { ascending: false });
-        const { data: reviews } = await supabase.from("canon_entry_reviews").select("*").eq("entry_id", payload.id).order("created_at", { ascending: false });
-        const { data: conflicts } = await supabase.from("canon_entry_conflicts").select("*").or(`entry_a_id.eq.${payload.id},entry_b_id.eq.${payload.id}`);
+        const { data: reviews } = await supabase.from("canon_entry_reviews").select("*").eq("entry_id", payload.id).eq("organization_id", organization_id).order("created_at", { ascending: false });
+        const { data: conflicts } = await supabase.from("canon_entry_conflicts").select("*").eq("organization_id", organization_id).or(`entry_a_id.eq.${payload.id},entry_b_id.eq.${payload.id}`);
         const { data: domains } = await supabase.from("canon_entry_domains").select("*").eq("entry_id", payload.id);
         const { data: constraints } = await supabase.from("canon_entry_usage_constraints").select("*").eq("entry_id", payload.id);
         return json({ entry, versions, reviews, conflicts, domains, constraints });

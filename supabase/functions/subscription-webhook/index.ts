@@ -1,4 +1,5 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
+import { timingSafeEqual } from "../_shared/url-safety.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -69,6 +70,19 @@ Deno.serve(async (req) => {
       );
     }
 
+    if (!result.success) {
+      return new Response(
+        JSON.stringify({
+          success: false,
+          message: "Failed to process webhook event",
+          event_id: event.id,
+          event_type: event.type,
+          action: result.action,
+        }),
+        { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+      );
+    }
+
     return new Response(
       JSON.stringify({
         success: true,
@@ -81,7 +95,7 @@ Deno.serve(async (req) => {
     );
   } catch (error) {
     console.error("Webhook error:", error);
-    return jsonError(`Internal error: ${(error as Error).message}`, 500);
+    return jsonError("Internal error", 500);
   }
 });
 
@@ -94,11 +108,14 @@ async function verifyStripeSignature(
   toleranceSeconds = 300,
 ): Promise<boolean> {
   try {
-    const elements = header.split(",");
+    const elements = header.split(",").map((e) => e.trim());
     const timestamp = elements.find((e) => e.startsWith("t="))?.slice(2);
-    const signature = elements.find((e) => e.startsWith("v1="))?.slice(3);
+    const signatures = elements
+      .filter((e) => e.startsWith("v1="))
+      .map((e) => e.slice(3))
+      .filter(Boolean);
 
-    if (!timestamp || !signature) return false;
+    if (!timestamp || signatures.length === 0) return false;
 
     // Check timestamp tolerance (prevent replay attacks)
     const ts = parseInt(timestamp, 10);
@@ -124,20 +141,17 @@ async function verifyStripeSignature(
       .map((b) => b.toString(16).padStart(2, "0"))
       .join("");
 
-    // Constant-time comparison
-    return timingSafeEqual(expectedSig, signature);
+    // Constant-time comparison against ALL v1= signatures (supports Stripe secret rotation)
+    let matched = false;
+    for (const signature of signatures) {
+      if (timingSafeEqual(expectedSig, signature)) {
+        matched = true;
+      }
+    }
+    return matched;
   } catch {
     return false;
   }
-}
-
-function timingSafeEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let result = 0;
-  for (let i = 0; i < a.length; i++) {
-    result |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  }
-  return result === 0;
 }
 
 // ─── Event Handlers ───
@@ -181,29 +195,27 @@ async function updateSubscriptionStatus(
   status: string,
 ): Promise<boolean> {
   try {
-    // Look up user by stripe_customer_id in profiles table
-    const { data: profile, error: findErr } = await supabase
-      .from("profiles")
-      .select("id")
-      .eq("stripe_customer_id", customerId)
-      .single();
-
-    if (findErr || !profile) {
-      console.error("Profile not found for customer:", customerId, findErr?.message);
+    if (!customerId || typeof customerId !== "string") {
+      console.error("Missing or invalid Stripe customerId");
       return false;
     }
 
-    const { error: updateErr } = await supabase
-      .from("profiles")
+    const { data: updatedAccounts, error: updateErr } = await supabase
+      .from("billing_accounts")
       .update({
-        subscription_status: status,
-        subscription_active: status === "active" || status === "trialing",
+        billing_status: status,
         updated_at: new Date().toISOString(),
       })
-      .eq("id", profile.id);
+      .eq("stripe_customer_id", customerId)
+      .select("id");
 
     if (updateErr) {
-      console.error("Update failed:", updateErr.message);
+      console.error("Billing account update failed:", updateErr.message);
+      return false;
+    }
+
+    if (!updatedAccounts || updatedAccounts.length === 0) {
+      console.error("Billing account not found for customer:", customerId);
       return false;
     }
 

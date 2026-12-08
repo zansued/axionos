@@ -1,5 +1,6 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
-import { corsHeaders } from "../_shared/cors.ts";
+import { handleCors, jsonResponse, errorResponse, notFoundOrForbiddenResponse } from "../_shared/cors.ts";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
+import { isValidUuid } from "../_shared/url-safety.ts";
 
 /**
  * Prevention Rule Engine — AxionOS Sprint 8
@@ -9,47 +10,40 @@ import { corsHeaders } from "../_shared/cors.ts";
  */
 
 Deno.serve(async (req) => {
-  if (req.method === "OPTIONS") {
-    return new Response(null, { headers: corsHeaders });
-  }
+  const cors = handleCors(req);
+  if (cors) return cors;
 
   try {
-    const authHeader = req.headers.get("Authorization");
-    if (!authHeader) {
-      return new Response(JSON.stringify({ error: "No authorization" }), {
-        status: 401,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-
-    const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-    const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-    const serviceClient = createClient(supabaseUrl, serviceKey);
+    const auth = await authenticateWithRateLimit(req, "prevention-rule-engine");
+    if (auth instanceof Response) return auth;
+    const { user, serviceClient } = auth;
 
     const body = await req.json();
     const { action = "promote", candidate_id, rule_id, organization_id } = body;
 
     if (action === "promote") {
       // Promote a candidate into an active rule
-      if (!candidate_id) {
-        return new Response(JSON.stringify({ error: "candidate_id required" }), {
-          status: 400,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
+      if (!isValidUuid(candidate_id)) {
+        return errorResponse("Valid candidate_id required", 400, req);
       }
 
       const { data: candidate, error: candErr } = await serviceClient
         .from("prevention_rule_candidates")
         .select("*")
         .eq("id", candidate_id)
-        .single();
+        .maybeSingle();
 
       if (candErr || !candidate) {
-        return new Response(JSON.stringify({ error: "Candidate not found" }), {
-          status: 404,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
+        return notFoundOrForbiddenResponse("Candidate", req);
       }
+
+      if (organization_id && organization_id !== candidate.organization_id) {
+        return notFoundOrForbiddenResponse("Candidate", req);
+      }
+
+      const orgId = candidate.organization_id as string;
+      const denied = await requireOrgMembership(serviceClient, user.id, orgId, { req });
+      if (denied) return denied;
 
       // Build trigger conditions from the candidate context
       const triggerConditions = [
@@ -60,7 +54,7 @@ Deno.serve(async (req) => {
         .from("active_prevention_rules")
         .insert({
           pattern_id: candidate.pattern_id,
-          organization_id: candidate.organization_id,
+          organization_id: orgId,
           rule_type: candidate.rule_type || "validation_rule",
           description: candidate.description,
           trigger_conditions: triggerConditions,
@@ -75,55 +69,51 @@ Deno.serve(async (req) => {
         .single();
 
       if (ruleErr) {
-        return new Response(JSON.stringify({ error: ruleErr.message }), {
-          status: 500,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
+        return errorResponse(ruleErr.message, 500, req);
       }
 
-      return new Response(JSON.stringify({ rule_created: true, rule_id: rule.id, rule }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+      return jsonResponse({ rule_created: true, rule_id: rule.id, rule }, 200, req);
 
     } else if (action === "toggle") {
       // Enable/disable a rule
-      if (!rule_id) {
-        return new Response(JSON.stringify({ error: "rule_id required" }), {
-          status: 400,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
+      if (!isValidUuid(rule_id)) {
+        return errorResponse("Valid rule_id required", 400, req);
       }
 
       const { data: existing } = await serviceClient
         .from("active_prevention_rules")
-        .select("enabled")
+        .select("enabled, organization_id")
         .eq("id", rule_id)
-        .single();
+        .maybeSingle();
+
+      if (!existing) {
+        return notFoundOrForbiddenResponse("Rule", req);
+      }
+
+      if (organization_id && organization_id !== existing.organization_id) {
+        return notFoundOrForbiddenResponse("Rule", req);
+      }
+
+      const orgId = existing.organization_id as string;
+      const denied = await requireOrgMembership(serviceClient, user.id, orgId, { req });
+      if (denied) return denied;
 
       const { error: togErr } = await serviceClient
         .from("active_prevention_rules")
-        .update({ enabled: !existing?.enabled, updated_at: new Date().toISOString() })
-        .eq("id", rule_id);
+        .update({ enabled: !existing.enabled, updated_at: new Date().toISOString() })
+        .eq("id", rule_id)
+        .eq("organization_id", orgId);
 
       if (togErr) {
-        return new Response(JSON.stringify({ error: togErr.message }), {
-          status: 500,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
+        return errorResponse(togErr.message, 500, req);
       }
 
-      return new Response(JSON.stringify({ toggled: true, enabled: !existing?.enabled }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+      return jsonResponse({ toggled: true, enabled: !existing.enabled }, 200, req);
 
     } else if (action === "list") {
       // List active rules
-      if (!organization_id) {
-        return new Response(JSON.stringify({ error: "organization_id required" }), {
-          status: 400,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
+      const denied = await requireOrgMembership(serviceClient, user.id, organization_id, { req });
+      if (denied) return denied;
 
       const { data: rules } = await serviceClient
         .from("active_prevention_rules")
@@ -131,18 +121,12 @@ Deno.serve(async (req) => {
         .eq("organization_id", organization_id)
         .order("confidence_score", { ascending: false });
 
-      return new Response(JSON.stringify({ rules: rules || [] }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+      return jsonResponse({ rules: rules || [] }, 200, req);
 
     } else if (action === "auto_promote") {
       // Auto-promote high-confidence candidates
-      if (!organization_id) {
-        return new Response(JSON.stringify({ error: "organization_id required" }), {
-          status: 400,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
+      const denied = await requireOrgMembership(serviceClient, user.id, organization_id, { req });
+      if (denied) return denied;
 
       const { data: candidates } = await serviceClient
         .from("prevention_rule_candidates")
@@ -167,7 +151,7 @@ Deno.serve(async (req) => {
           .from("active_prevention_rules")
           .insert({
             pattern_id: candidate.pattern_id,
-            organization_id: candidate.organization_id,
+            organization_id,
             rule_type: candidate.rule_type || "validation_rule",
             description: candidate.description,
             trigger_conditions: [
@@ -184,24 +168,16 @@ Deno.serve(async (req) => {
         if (!error) promoted++;
       }
 
-      return new Response(JSON.stringify({
+      return jsonResponse({
         auto_promoted: promoted,
         candidates_evaluated: newCandidates.length,
-      }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+      }, 200, req);
     }
 
-    return new Response(JSON.stringify({ error: "Unknown action" }), {
-      status: 400,
-      headers: { ...corsHeaders, "Content-Type": "application/json" },
-    });
+    return errorResponse("Unknown action", 400, req);
 
   } catch (e: any) {
     console.error("Prevention rule engine error:", e);
-    return new Response(JSON.stringify({ error: e.message }), {
-      status: 500,
-      headers: { ...corsHeaders, "Content-Type": "application/json" },
-    });
+    return errorResponse(e.message || "Unknown error", 500, req);
   }
 });

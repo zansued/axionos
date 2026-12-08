@@ -11,6 +11,7 @@ import { detectAdaptiveRegression, DEFAULT_PROFILES, type TenantRegressionProfil
 import { handleCors, errorResponse } from "../_shared/cors.ts";
 import { authenticateWithRateLimit } from "../_shared/auth.ts";
 import { logSecurityAudit, resolveAndValidateOrg } from "../_shared/security-audit.ts";
+import { isValidUuid } from "../_shared/url-safety.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -31,6 +32,7 @@ Deno.serve(async (req) => {
 
     const { orgId: organizationId, error: orgError } = await resolveAndValidateOrg(supabase, user.id, payloadOrgId);
     if (orgError || !organizationId) return errorResponse(orgError || "Organization access denied", 403, req);
+    if (!isValidUuid(organizationId)) return errorResponse("Valid organizationId is required", 400, req);
 
     await logSecurityAudit(supabase, {
       organization_id: organizationId, actor_id: user.id,
@@ -41,6 +43,9 @@ Deno.serve(async (req) => {
 
     // ── Helper: load transition rules (tenant-specific or defaults) ──
     async function loadTransitionRules(): Promise<TransitionRule[]> {
+      if (!isValidUuid(organizationId)) {
+        throw new Error("Invalid organizationId");
+      }
       const { data } = await supabase
         .from("autonomy_transition_rules")
         .select("*")
@@ -238,7 +243,8 @@ Deno.serve(async (req) => {
             blocked_action_classes: evaluation.blocked_actions,
             updated_at: new Date().toISOString(),
           })
-          .eq("id", params.domain_id);
+          .eq("id", params.domain_id)
+          .eq("organization_id", organizationId);
 
         // Record approved attempt for downgrades too
         if (evaluation.direction === "downgrade") {
@@ -399,7 +405,8 @@ Deno.serve(async (req) => {
             await supabase
               .from("autonomy_domains")
               .update({ current_autonomy_level: downgrade.new_level, updated_at: new Date().toISOString() })
-              .eq("id", params.domain_id);
+              .eq("id", params.domain_id)
+              .eq("organization_id", organizationId);
 
             await supabase.from("autonomy_adjustment_events").insert({
               organization_id: organizationId,

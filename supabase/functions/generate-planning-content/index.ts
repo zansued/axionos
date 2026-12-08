@@ -1,6 +1,6 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
-import { handleCors, corsHeaders, jsonResponse, errorResponse } from "../_shared/cors.ts";
-import { authenticateWithRateLimit } from "../_shared/auth.ts";
+import { handleCors, corsHeaders, jsonResponse, errorResponse, notFoundOrForbiddenResponse } from "../_shared/cors.ts";
+import { authenticateWithRateLimit, requireOrgMembership, SYSTEM_USER_ID } from "../_shared/auth.ts";
+import { isValidUuid } from "../_shared/url-safety.ts";
 import { callAI } from "../_shared/ai-client.ts";
 
 /**
@@ -18,23 +18,39 @@ Deno.serve(async (req) => {
   try {
     const auth = await authenticateWithRateLimit(req, "generate-planning-content");
     if (auth instanceof Response) return auth;
+    const { user, serviceClient } = auth;
 
     const { title, type, existingPrd, sessionId } = await req.json();
 
-    if (!sessionId) {
-      return errorResponse("sessionId is required", 400);
+    if (!isValidUuid(sessionId)) {
+      return errorResponse("Valid sessionId is required", 400, req);
     }
 
     if (type !== "prd" && type !== "architecture") {
-      return errorResponse("Invalid type. Use 'prd' or 'architecture'.", 400);
+      return errorResponse("Invalid type. Use 'prd' or 'architecture'.", 400, req);
+    }
+
+    const { data: session, error: sessionErr } = await serviceClient
+      .from("planning_sessions")
+      .select("organization_id, user_id")
+      .eq("id", sessionId)
+      .maybeSingle();
+
+    if (sessionErr || !session) {
+      return notFoundOrForbiddenResponse("Planning session", req);
+    }
+
+    if (session.organization_id) {
+      const denied = await requireOrgMembership(serviceClient, user.id, session.organization_id, {
+        allowedRoles: ["owner", "admin", "editor"],
+        req,
+      });
+      if (denied) return denied;
+    } else if (user.id !== SYSTEM_USER_ID && session.user_id !== user.id) {
+      return notFoundOrForbiddenResponse("Planning session", req);
     }
 
     const apiKey = Deno.env.get("LOVABLE_API_KEY") || "";
-
-    const serviceClient = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
-    );
 
     // Mark session as generating
     const fieldName = type === "prd" ? "prd_content" : "architecture_content";

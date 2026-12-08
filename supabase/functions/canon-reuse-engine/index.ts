@@ -1,4 +1,4 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -14,19 +14,24 @@ Deno.serve(async (req: Request) => {
     return new Response(null, { headers: corsHeaders });
   }
 
+  const auth = await authenticateWithRateLimit(req, "canon-reuse-engine");
+  if (auth instanceof Response) return auth;
+
   try {
-    const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-    const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-    const supabase = createClient(supabaseUrl, serviceKey);
+    const supabase = auth.serviceClient;
 
     const body = await req.json();
-    const { action, organization_id: orgId } = body;
+    const { action } = body;
+    const orgId = body.organization_id || body.orgId;
 
     if (!orgId) {
       return new Response(JSON.stringify({ error: "organization_id required" }), {
         status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }
+
+    const denied = await requireOrgMembership(supabase, auth.user.id, orgId, { req });
+    if (denied) return denied;
 
     /* ─── apply_canon_guidance ─── */
     if (action === "apply_canon_guidance") {

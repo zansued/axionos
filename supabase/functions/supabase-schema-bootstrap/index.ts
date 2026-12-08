@@ -2,9 +2,9 @@
 // Creates an isolated PostgreSQL schema for each generated project
 // inside the connected Supabase instance.
 
-import { createClient } from "npm:@supabase/supabase-js@2";
 import { bootstrapPipeline } from "../_shared/pipeline-bootstrap.ts";
 import { jsonResponse, errorResponse } from "../_shared/cors.ts";
+import { isValidSchemaName, isSamePlatformSupabaseUrl } from "../_shared/url-safety.ts";
 import {
   pipelineLog, updateInitiative, createJob, completeJob, failJob,
 } from "../_shared/pipeline-helpers.ts";
@@ -13,7 +13,9 @@ import {
 } from "../_shared/brain-helpers.ts";
 
 Deno.serve(async (req) => {
-  const result = await bootstrapPipeline(req, "supabase-schema-bootstrap");
+  const result = await bootstrapPipeline(req, "supabase-schema-bootstrap", {
+    allowedRoles: ["owner", "admin", "editor"],
+  });
   if (result instanceof Response) return result;
   const { initiative, ctx, serviceClient } = result;
 
@@ -43,7 +45,7 @@ Deno.serve(async (req) => {
         success: true,
         skipped: true,
         message: "No Supabase connection found — stage skipped",
-      });
+      }, 200, req);
     }
 
     await pipelineLog(ctx, "schema_bootstrap_connection",
@@ -56,61 +58,44 @@ Deno.serve(async (req) => {
       n.node_type === "data_infrastructure" || n.name === "data_infrastructure"
     );
 
-    // Derive project_id: use initiative short id (first 8 chars)
-    const projectId = ctx.initiativeId.replace(/-/g, "").slice(0, 8);
+    // Derive project_id: use initiative short id (first 8 hex chars, lowercase)
+    const projectId = ctx.initiativeId.replace(/-/g, "").slice(0, 8).toLowerCase();
     const schemaName = `app_${projectId}`;
+
+    if (!isValidSchemaName(schemaName)) {
+      if (jobId) await failJob(ctx, jobId, "Invalid schema name derived from initiative ID");
+      await updateInitiative(ctx, { stage_status: "dependencies_analyzed" });
+      return errorResponse("Invalid schema name", 400, req);
+    }
 
     await pipelineLog(ctx, "schema_bootstrap_schema_name",
       `📐 Schema name: ${schemaName} (project_id: ${projectId})`);
 
     // ── 3. Connect to Supabase target and create schema ──
-    // We use the service_role_key from secrets to connect to the TARGET Supabase
-    // The supabase_connections table stores the URL + anon_key;
-    // the service_role_key for the target is needed for DDL operations.
-    // For AxionOS-managed instances, we use the platform's service role.
+    // Security guard (C1): NEVER send platform SUPABASE_SERVICE_ROLE_KEY to external/tenant URLs.
+    const platformUrl = Deno.env.get("SUPABASE_URL") || "";
     const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
     const targetUrl = conn.supabase_url;
+    const isSamePlatform = isSamePlatformSupabaseUrl(targetUrl, platformUrl);
 
-    if (!serviceRoleKey) {
-      throw new Error("SUPABASE_SERVICE_ROLE_KEY is required for schema creation");
-    }
-
-    // Create a service-role client pointing to the TARGET Supabase
-    const targetClient = createClient(targetUrl, serviceRoleKey, {
-      auth: { persistSession: false, autoRefreshToken: false },
-    });
-
-    // ── 3a. Execute CREATE SCHEMA via RPC ──
-    // Since we can't run raw SQL, we'll use the REST API to call a function.
-    // We need to create the schema through a management endpoint.
-    // The safest way is via the Supabase Management API (pg_query) or a pre-existing function.
-    // For now, we use the REST endpoint to run the SQL via the pg_net extension or
-    // fall back to calling the SQL endpoint directly.
-
-    const sqlEndpoint = `${targetUrl}/rest/v1/rpc/`;
-
-    // Try creating schema via direct SQL endpoint (requires service_role)
     const createSchemaSQL = `CREATE SCHEMA IF NOT EXISTS ${schemaName}`;
-    const sqlResp = await fetch(`${targetUrl}/pg`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${serviceRoleKey}`,
-        apikey: serviceRoleKey,
-      },
-      body: JSON.stringify({ query: createSchemaSQL }),
-    });
-
     let schemaCreated = false;
     let creationMethod = "unknown";
+    let requiresManualSql = false;
 
-    if (sqlResp.ok) {
-      schemaCreated = true;
-      creationMethod = "pg_endpoint";
-      await sqlResp.text(); // consume body
+    if (!isSamePlatform) {
+      requiresManualSql = true;
+      creationMethod = "pending_manual";
+      await pipelineLog(ctx, "schema_bootstrap_manual",
+        `⚠️ External Supabase connection detected — skipping remote DDL execution to avoid leaking platform service credentials. Run SQL manually: ${createSchemaSQL}`,
+        { sql: createSchemaSQL, requires_manual_sql: true, reason: "external_supabase_url" });
     } else {
-      // Fallback: try via SQL HTTP API
-      const sqlApiResp = await fetch(`${targetUrl}/sql`, {
+      if (!serviceRoleKey) {
+        throw new Error("SUPABASE_SERVICE_ROLE_KEY is required for schema creation");
+      }
+
+      // Try creating schema via direct SQL endpoint (same-platform only)
+      const sqlResp = await fetch(`${targetUrl}/pg`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -120,28 +105,45 @@ Deno.serve(async (req) => {
         body: JSON.stringify({ query: createSchemaSQL }),
       });
 
-      if (sqlApiResp.ok) {
+      if (sqlResp.ok) {
         schemaCreated = true;
-        creationMethod = "sql_api";
-        await sqlApiResp.text();
+        creationMethod = "pg_endpoint";
+        await sqlResp.text(); // consume body
       } else {
-        const fallbackBody = await sqlApiResp.text();
-        console.error("Schema creation fallback failed:", fallbackBody);
+        // Fallback: try via SQL HTTP API
+        const sqlApiResp = await fetch(`${targetUrl}/sql`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${serviceRoleKey}`,
+            apikey: serviceRoleKey,
+          },
+          body: JSON.stringify({ query: createSchemaSQL }),
+        });
 
-        // Final fallback: try via the /rest/v1/ endpoint using a function
-        // If all SQL endpoints fail, we register it as pending for manual execution
-        await pipelineLog(ctx, "schema_bootstrap_manual",
-          `⚠️ Automated schema creation failed — registering for manual execution. SQL: ${createSchemaSQL}`,
-          { sql: createSchemaSQL, error: fallbackBody.slice(0, 200) });
+        if (sqlApiResp.ok) {
+          schemaCreated = true;
+          creationMethod = "sql_api";
+          await sqlApiResp.text();
+        } else {
+          const fallbackBody = await sqlApiResp.text();
+          console.error("Schema creation fallback failed:", fallbackBody);
 
-        creationMethod = "pending_manual";
+          // Register as pending for manual execution
+          await pipelineLog(ctx, "schema_bootstrap_manual",
+            `⚠️ Automated schema creation failed — registering for manual execution. SQL: ${createSchemaSQL}`,
+            { sql: createSchemaSQL, requires_manual_sql: true, error: fallbackBody.slice(0, 200) });
+
+          creationMethod = "pending_manual";
+          requiresManualSql = true;
+        }
       }
     }
 
     // ── 4. Validate schema creation ──
     let schemaValidated = false;
 
-    if (schemaCreated) {
+    if (schemaCreated && isSamePlatform) {
       // Verify by querying information_schema
       const verifySQL = `SELECT schema_name FROM information_schema.schemata WHERE schema_name = '${schemaName}'`;
       const verifyResp = await fetch(`${targetUrl}/pg`, {
@@ -225,6 +227,8 @@ Deno.serve(async (req) => {
       database_provider: "supabase",
       connection_name: conn.label || "default",
       creation_method: creationMethod,
+      requires_manual_sql: requiresManualSql,
+      ...(requiresManualSql ? { pending_sql: createSchemaSQL } : {}),
       isolation_rules_enforced: true,
       generated_at: new Date().toISOString(),
     };
@@ -257,12 +261,12 @@ Deno.serve(async (req) => {
     return jsonResponse({
       success: true,
       ...report,
-    });
+    }, 200, req);
 
   } catch (e) {
     console.error("supabase-schema-bootstrap error:", e);
     if (jobId) await failJob(ctx, jobId, e instanceof Error ? e.message : "Unknown error");
     await updateInitiative(ctx, { stage_status: "dependencies_analyzed" }); // rollback
-    return errorResponse(e instanceof Error ? e.message : "Unknown error");
+    return errorResponse(e instanceof Error ? e.message : "Unknown error", 500, req);
   }
 });

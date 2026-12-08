@@ -1,7 +1,7 @@
 // Sprint 69 — Onboarding, Templates & Vertical Starters Engine
 // Edge function providing overview, template management, vertical starters, recommendations, and onboarding outcomes.
 
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { authenticateWithRateLimit } from "../_shared/auth.ts";
 import { getDefaultOnboardingFlow, evaluateOnboardingClarity, buildOnboardingFlowsOverview } from "../_shared/onboarding-templates-vertical-starters/onboarding-flow-manager.ts";
 import { getBuiltInTemplates, findBestTemplate } from "../_shared/onboarding-templates-vertical-starters/initiative-template-library.ts";
 import { getBuiltInVerticals, recommendVertical } from "../_shared/onboarding-templates-vertical-starters/vertical-starter-library.ts";
@@ -19,6 +19,9 @@ const corsHeaders = {
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
+
+  const auth = await authenticateWithRateLimit(req, "onboarding-templates-vertical-starters-engine");
+  if (auth instanceof Response) return auth;
 
   try {
     const { action, params } = await req.json();

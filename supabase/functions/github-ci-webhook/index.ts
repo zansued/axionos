@@ -1,5 +1,6 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
-import { handleCors, corsHeaders, jsonResponse, errorResponse } from "../_shared/cors.ts";
+import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
+import { assertGitHubApiUrl, extractBearerToken, isValidSecret } from "../_shared/url-safety.ts";
 import { pipelineLog, createJob, completeJob, failJob } from "../_shared/pipeline-helpers.ts";
 import { recordError, generateBrainContext } from "../_shared/brain-helpers.ts";
 import type { PipelineContext } from "../_shared/pipeline-helpers.ts";
@@ -85,35 +86,45 @@ Deno.serve(async (req) => {
   if (cors) return cors;
 
   try {
-    const webhookSecret = Deno.env.get("SYNKRAIOS_WEBHOOK_SECRET");
+    const primaryWebhookSecret = Deno.env.get("AXIONOS_WEBHOOK_SECRET");
+    const legacyWebhookSecret = Deno.env.get("SYNKRAIOS_WEBHOOK_SECRET");
+    const configuredSecrets = [primaryWebhookSecret, legacyWebhookSecret].filter((s): s is string => !!s);
     const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
 
-    if (!webhookSecret || !serviceRoleKey) {
-      console.error("Missing SYNKRAIOS_WEBHOOK_SECRET or SUPABASE_SERVICE_ROLE_KEY");
-      return errorResponse("Server configuration error", 500);
+    if (configuredSecrets.length === 0 || !serviceRoleKey) {
+      console.error("Missing AXIONOS_WEBHOOK_SECRET / SYNKRAIOS_WEBHOOK_SECRET or SUPABASE_SERVICE_ROLE_KEY");
+      return errorResponse("Server configuration error", 500, req);
     }
+    const webhookSecret = configuredSecrets[0];
 
-    // ── Auth: GitHub signature OR Bearer token ──
+    // ── Auth: GitHub signature OR Bearer token (timing-safe) ──
     const rawBody = await req.text();
     const githubSignature = req.headers.get("x-hub-signature-256");
     const authHeader = req.headers.get("Authorization");
+    const bearerToken = extractBearerToken(authHeader);
     const githubEvent = req.headers.get("x-github-event");
 
     let isGitHubNative = false;
 
     if (githubSignature) {
-      // Native GitHub webhook with HMAC signature
-      const valid = await verifyGitHubSignature(webhookSecret, rawBody, githubSignature);
+      // Native GitHub webhook with HMAC signature (check primary then legacy secret)
+      let valid = false;
+      for (const secret of configuredSecrets) {
+        if (await verifyGitHubSignature(secret, rawBody, githubSignature)) {
+          valid = true;
+          break;
+        }
+      }
       if (!valid) {
         console.error("GitHub webhook signature verification failed");
-        return errorResponse("Invalid webhook signature", 401);
+        return errorResponse("Invalid webhook signature", 401, req);
       }
       isGitHubNative = true;
-    } else if (authHeader === `Bearer ${webhookSecret}`) {
+    } else if (configuredSecrets.some((secret) => isValidSecret(bearerToken, secret))) {
       // Internal call with Bearer token (from CI workflow curl)
       isGitHubNative = false;
     } else {
-      return errorResponse("Unauthorized — invalid signature or token", 401);
+      return errorResponse("Unauthorized — invalid signature or token", 401, req);
     }
 
     const serviceClient = createClient(
@@ -128,7 +139,7 @@ Deno.serve(async (req) => {
       const params = new URLSearchParams(rawBody);
       const payloadStr = params.get("payload");
       if (!payloadStr) {
-        return errorResponse("Missing 'payload' in form-encoded body", 400);
+        return errorResponse("Missing 'payload' in form-encoded body", 400, req);
       }
       payload = JSON.parse(payloadStr);
     } else {
@@ -144,7 +155,7 @@ Deno.serve(async (req) => {
     return await handleInternalCIWebhook(serviceClient, payload, webhookSecret);
   } catch (e) {
     console.error("GitHub CI webhook error:", e);
-    return errorResponse(e instanceof Error ? e.message : "Unknown error", 500);
+    return errorResponse(e instanceof Error ? e.message : "Unknown error", 500, req);
   }
 });
 
@@ -346,15 +357,27 @@ async function handleGitHubEvent(
         .single();
 
       if (gitConn?.github_token && logsUrl) {
-        const logResp = await fetch(logsUrl, {
-          headers: {
-            Authorization: `Bearer ${gitConn.github_token}`,
-            Accept: "application/vnd.github.v3+json",
-          },
-        });
-        if (logResp.ok) {
-          buildLog = await logResp.text();
-          extractedErrors = extractErrorsFromLogs(buildLog);
+        let safeLogsUrl: string | null = null;
+        try {
+          safeLogsUrl = assertGitHubApiUrl(logsUrl).toString();
+        } catch (urlErr) {
+          console.warn(
+            "Skipping CI logs fetch — URL is not an allowed api.github.com endpoint:",
+            logsUrl,
+            urlErr instanceof Error ? urlErr.message : String(urlErr)
+          );
+        }
+        if (safeLogsUrl) {
+          const logResp = await fetch(safeLogsUrl, {
+            headers: {
+              Authorization: `Bearer ${gitConn.github_token}`,
+              Accept: "application/vnd.github.v3+json",
+            },
+          });
+          if (logResp.ok) {
+            buildLog = await logResp.text();
+            extractedErrors = extractErrorsFromLogs(buildLog);
+          }
         }
       }
     } catch (e) {

@@ -1,4 +1,4 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -10,13 +10,16 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS")
     return new Response(null, { headers: corsHeaders });
 
+  const auth = await authenticateWithRateLimit(req, "capability-registry");
+  if (auth instanceof Response) return auth;
+
   try {
-    const supabase = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!
-    );
+    const supabase = auth.serviceClient;
 
     const { action, ...params } = await req.json();
+
+    const denied = await requireOrgMembership(supabase, auth.user.id, params.organization_id, { req });
+    if (denied) return denied;
 
     switch (action) {
       case "register_capability": return await registerCapability(supabase, params);
@@ -120,9 +123,9 @@ async function listCapabilities(sb: any, p: any) {
 
 async function capabilityDetail(sb: any, p: any) {
   const [pkgRes, verRes, evtRes] = await Promise.all([
-    sb.from("capability_packages").select("*").eq("id", p.package_id).single(),
-    sb.from("capability_package_versions").select("*").eq("package_id", p.package_id).order("created_at", { ascending: false }),
-    sb.from("capability_package_events").select("*").eq("package_id", p.package_id).order("created_at", { ascending: false }).limit(20),
+    sb.from("capability_packages").select("*").eq("id", p.package_id).eq("organization_id", p.organization_id).single(),
+    sb.from("capability_package_versions").select("*").eq("package_id", p.package_id).eq("organization_id", p.organization_id).order("created_at", { ascending: false }),
+    sb.from("capability_package_events").select("*").eq("package_id", p.package_id).eq("organization_id", p.organization_id).order("created_at", { ascending: false }).limit(20),
   ]);
   return json({
     package: pkgRes.data,
@@ -134,7 +137,7 @@ async function capabilityDetail(sb: any, p: any) {
 async function updateStatus(sb: any, p: any) {
   const updates: any = { updated_at: new Date().toISOString() };
   if (p.lifecycle_status) updates.lifecycle_status = p.lifecycle_status;
-  const { error } = await sb.from("capability_packages").update(updates).eq("id", p.package_id);
+  const { error } = await sb.from("capability_packages").update(updates).eq("id", p.package_id).eq("organization_id", p.organization_id);
   if (error) return json({ error: error.message }, 400);
   return json({ ok: true });
 }
@@ -144,6 +147,7 @@ async function inspectDependencies(sb: any, p: any) {
     .from("capability_packages")
     .select("compatibility_posture")
     .eq("id", p.package_id)
+    .eq("organization_id", p.organization_id)
     .single();
   return json({ compatibility: data?.compatibility_posture || {} });
 }
@@ -153,6 +157,7 @@ async function explainCapability(sb: any, p: any) {
     .from("capability_packages")
     .select("*")
     .eq("id", p.package_id)
+    .eq("organization_id", p.organization_id)
     .single();
   if (!pkg) return json({ error: "Package not found" }, 404);
 

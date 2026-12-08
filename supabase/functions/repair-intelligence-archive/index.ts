@@ -1,4 +1,4 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 import { registerFailure } from "../_shared/repair-intelligence/failure-memory-archiver.ts";
 import { normalizeFailureSignature, registerSignature } from "../_shared/repair-intelligence/failure-signature-normalizer.ts";
 import { registerRepairAttempt, extractMitigationPattern } from "../_shared/repair-intelligence/repair-pattern-extractor.ts";
@@ -16,12 +16,15 @@ const corsHeaders = {
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
+  const auth = await authenticateWithRateLimit(req, "repair-intelligence-archive");
+  if (auth instanceof Response) return auth;
+
   try {
-    const supabase = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!
-    );
+    const supabase = auth.serviceClient;
     const { action, ...params } = await req.json();
+
+    const denied = await requireOrgMembership(supabase, auth.user.id, params.organization_id, { req });
+    if (denied) return denied;
 
     switch (action) {
       case "register_failure": {
@@ -95,7 +98,8 @@ Deno.serve(async (req) => {
         // Update entry confidence
         await supabase.from('failure_memory_entries')
           .update({ confidence_score: confidence.overallConfidence, updated_at: new Date().toISOString() })
-          .eq('id', params.failure_memory_id);
+          .eq('id', params.failure_memory_id)
+          .eq('organization_id', params.organization_id);
         return new Response(JSON.stringify(confidence), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
       }
 
@@ -104,6 +108,7 @@ Deno.serve(async (req) => {
           .from('failure_memory_entries')
           .select('*')
           .eq('id', params.failure_memory_id)
+          .eq('organization_id', params.organization_id)
           .single();
         if (!entry) return new Response(JSON.stringify({ error: 'Entry not found' }), { status: 404, headers: { ...corsHeaders, "Content-Type": "application/json" } });
         

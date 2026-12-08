@@ -24,7 +24,7 @@ Deno.serve(async (req: Request) => {
       return new Response(JSON.stringify({ error: "organization_id required" }), { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } });
     }
 
-    const memberCheck = await requireOrgMembership(serviceClient, user.id, organization_id);
+    const memberCheck = await requireOrgMembership(serviceClient, user.id, organization_id, { req });
     if (memberCheck instanceof Response) return memberCheck;
 
     const json = (data: unknown) => new Response(JSON.stringify(data), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
@@ -64,6 +64,7 @@ Deno.serve(async (req: Request) => {
           .from("initiatives")
           .select("id, stage_status, build_status, deploy_url, repo_url")
           .eq("id", initiative_id)
+          .eq("organization_id", organization_id)
           .maybeSingle();
 
         if (!init) return json({ error: "Initiative not found" });
@@ -82,6 +83,7 @@ Deno.serve(async (req: Request) => {
           .from("initiatives")
           .select("id, stage_status, deploy_url, repo_url")
           .eq("id", initiative_id)
+          .eq("organization_id", organization_id)
           .maybeSingle();
 
         if (!init) return json({ error: "Initiative not found" });
@@ -96,6 +98,7 @@ Deno.serve(async (req: Request) => {
           .from("initiatives")
           .select("id, stage_status, build_status, deploy_url, repo_url")
           .eq("id", initiative_id)
+          .eq("organization_id", organization_id)
           .maybeSingle();
 
         if (!init) return json({ error: "Initiative not found" });
@@ -116,6 +119,7 @@ Deno.serve(async (req: Request) => {
           .from("initiatives")
           .select("id, stage_status, build_status, deploy_url, repo_url")
           .eq("id", initiative_id)
+          .eq("organization_id", organization_id)
           .maybeSingle();
 
         if (!init) return json({ error: "Initiative not found" });

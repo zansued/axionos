@@ -38,7 +38,9 @@ const HEALTH_CHECK_RETRIES = 3;
 const HEALTH_CHECK_DELAY_MS = 8000;
 
 Deno.serve(async (req) => {
-  const result = await bootstrapPipeline(req, "initiative-deploy-engine");
+  const result = await bootstrapPipeline(req, "initiative-deploy-engine", {
+    allowedRoles: ["owner", "admin", "editor"],
+  });
   if (result instanceof Response) return result;
   const { initiative, ctx, serviceClient, body } = result;
 

@@ -1,4 +1,6 @@
 import { SupabaseClient } from "npm:@supabase/supabase-js@2";
+import { SYSTEM_USER_ID, type OrgRole } from "./auth.ts";
+import { isValidUuid } from "./url-safety.ts";
 
 export interface AuditEntry {
   organization_id: string;
@@ -39,8 +41,21 @@ export async function logSecurityAudit(
 export async function resolveAndValidateOrg(
   serviceClient: SupabaseClient,
   userId: string,
-  payloadOrgId?: string
+  payloadOrgId?: string,
+  allowedRoles?: OrgRole[]
 ): Promise<{ orgId: string | null; error: string | null }> {
+  // Internal service_role calls bypass membership lookup but MUST supply a valid org UUID
+  if (userId === SYSTEM_USER_ID) {
+    if (!payloadOrgId || !isValidUuid(payloadOrgId)) {
+      return { orgId: null, error: "Valid organization_id is required" };
+    }
+    return { orgId: payloadOrgId, error: null };
+  }
+
+  if (payloadOrgId && !isValidUuid(payloadOrgId)) {
+    return { orgId: null, error: "Organization access denied" };
+  }
+
   const { data: memberships, error } = await serviceClient
     .from("organization_members")
     .select("organization_id, role")
@@ -57,9 +72,15 @@ export async function resolveAndValidateOrg(
       // Sprint 199: Same generic error — do not reveal whether org exists
       return { orgId: null, error: "Organization access denied" };
     }
+    if (allowedRoles && !allowedRoles.includes(match.role as OrgRole)) {
+      return { orgId: null, error: "Insufficient role permissions" };
+    }
     return { orgId: payloadOrgId, error: null };
   }
 
-  // Default to first org
-  return { orgId: memberships[0].organization_id, error: null };
+  const first = memberships[0];
+  if (allowedRoles && !allowedRoles.includes(first.role as OrgRole)) {
+    return { orgId: null, error: "Insufficient role permissions" };
+  }
+  return { orgId: first.organization_id, error: null };
 }

@@ -159,14 +159,14 @@ export default function Initiatives() {
     queryKey: ["git-connections", currentOrg?.id],
     queryFn: async () => {
       if (!currentOrg) return [];
-      const { data, error } = await supabase
-        .from("git_connections")
-        .select("*, github_token")
+      const { data, error } = await (supabase as any)
+        .from("git_connections_safe")
+        .select("id, repo_owner, repo_name, default_branch, has_token, status, provider, workspace_id, created_at")
         .eq("organization_id", currentOrg.id)
         .eq("status", "active")
         .order("created_at", { ascending: false });
       if (error) throw error;
-      return data;
+      return data || [];
     },
     enabled: !!currentOrg,
   });

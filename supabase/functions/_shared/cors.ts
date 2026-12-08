@@ -3,12 +3,16 @@
 // Example: ALLOWED_ORIGINS=https://meuapp.com,https://staging.meuapp.com
 
 const FALLBACK_ORIGINS = [
+  "https://axionos.com",
+  "https://axionos.vercel.app",
   "https://synkraios.lovable.app",
   "https://id-preview--ccef78df-1438-43ec-94d2-4ad01c14fb3a.lovable.app",
   "https://ccef78df-1438-43ec-94d2-4ad01c14fb3a.lovableproject.com",
-  "https://axionos.com",
-  "https://axionos.vercel.app",
   "https://aios.techstorebrasil.com",
+  "http://localhost:8080",
+  "http://127.0.0.1:8080",
+  "http://localhost:5173",
+  "http://127.0.0.1:5173",
 ];
 
 function getAllowedOrigins(): string[] {

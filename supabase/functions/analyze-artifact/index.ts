@@ -1,5 +1,5 @@
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
-import { authenticateWithRateLimit } from "../_shared/auth.ts";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 import { callAI } from "../_shared/ai-client.ts";
 
 Deno.serve(async (req) => {
@@ -21,6 +21,14 @@ Deno.serve(async (req) => {
       .single();
 
     if (artErr || !artifact) throw new Error("Artefato não encontrado");
+
+    if (autoDecide) {
+      const denied = await requireOrgMembership(serviceClient, user.id, artifact.organization_id, {
+        allowedRoles: ["owner", "admin", "editor", "reviewer"],
+        req,
+      });
+      if (denied) return denied;
+    }
 
     const { data: reviews } = await userClient
       .from("artifact_reviews")

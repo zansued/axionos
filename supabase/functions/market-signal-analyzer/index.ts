@@ -1,5 +1,6 @@
 import { bootstrapPipeline } from "../_shared/pipeline-bootstrap.ts";
 import { jsonResponse, errorResponse } from "../_shared/cors.ts";
+import { assertSafeExternalUrl } from "../_shared/url-safety.ts";
 import { callAI } from "../_shared/ai-client.ts";
 import { pipelineLog, updateInitiative, createJob, completeJob, failJob } from "../_shared/pipeline-helpers.ts";
 
@@ -32,7 +33,8 @@ Deno.serve(async (req) => {
 
       if (firecrawlApiKey) {
         try {
-          console.log("Scraping market reference:", referenceUrl);
+          const safeReferenceUrl = assertSafeExternalUrl(referenceUrl).toString();
+          console.log("Scraping market reference:", safeReferenceUrl);
           const scrapeResp = await fetch(`${firecrawlBaseUrl}/v1/scrape`, {
             method: "POST",
             headers: {
@@ -40,7 +42,7 @@ Deno.serve(async (req) => {
               "Content-Type": "application/json",
             },
             body: JSON.stringify({
-              url: referenceUrl,
+              url: safeReferenceUrl,
               formats: ["markdown"],
               onlyMainContent: true,
             }),
@@ -170,11 +172,11 @@ Return ONLY valid JSON, no markdown fences.`;
     };
 
     await completeJob(ctx, jobId, outputs);
-    return jsonResponse(outputs);
+    return jsonResponse(outputs, 200, req);
   } catch (e: any) {
     console.error("Market Signal Analyzer error:", e);
     await failJob(ctx, jobId, e.message);
     await updateInitiative(ctx, { stage_status: "opportunity_discovered" as any });
-    return errorResponse(e.message, 500);
+    return errorResponse(e.message, 500, req);
   }
 });

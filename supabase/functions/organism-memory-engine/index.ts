@@ -1,4 +1,4 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 import { assembleUnifiedMemory } from "../_shared/memory-evolution/unified-memory-assembler.ts";
 import { runLifecycleSweep, applyEvictions, DEFAULT_LIFECYCLE_CONFIG } from "../_shared/memory-evolution/memory-lifecycle-engine.ts";
 import { analyzeConsolidation } from "../_shared/memory-evolution/memory-consolidation-engine.ts";
@@ -13,13 +13,16 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS")
     return new Response(null, { headers: corsHeaders });
 
+  const auth = await authenticateWithRateLimit(req, "organism-memory-engine");
+  if (auth instanceof Response) return auth;
+
   try {
-    const supabase = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!
-    );
+    const supabase = auth.serviceClient;
 
     const { action, organization_id, ...params } = await req.json();
+
+    const denied = await requireOrgMembership(supabase, auth.user.id, organization_id, { req });
+    if (denied) return denied;
 
     switch (action) {
       case "store_memory":
@@ -96,7 +99,7 @@ async function storeMemory(supabase: any, orgId: string, params: any) {
 
     if (evictCandidates?.length) {
       const ids = evictCandidates.map((e: any) => e.memory_id);
-      await supabase.from("organism_memory").delete().in("memory_id", ids);
+      await supabase.from("organism_memory").delete().in("memory_id", ids).eq("organization_id", orgId);
     }
   }
 

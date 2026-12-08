@@ -28,7 +28,7 @@ interface PipelineContextValue {
     initiativeId: string,
     stage: string,
     comment?: string,
-    publishParams?: { github_token: string; owner: string; repo: string; base_branch: string }
+    publishParams?: { github_token?: string; connection_id?: string; owner: string; repo: string; base_branch: string }
   ) => void;
   rollbackToStage: (initiativeId: string, macroKey: string) => Promise<void>;
   markAllRead: () => void;
@@ -216,7 +216,7 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
       initiativeId: string,
       stage: string,
       comment?: string,
-      publishParams?: { github_token: string; owner: string; repo: string; base_branch: string }
+      publishParams?: { github_token?: string; connection_id?: string; owner: string; repo: string; base_branch: string }
     ) => {
       // Guard: prevent concurrent stages on the same initiative
       if (running[initiativeId] && running[initiativeId] !== stage) {

@@ -1,33 +1,20 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
-import { corsHeaders } from "../_shared/cors.ts";
+import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 
 Deno.serve(async (req) => {
-  if (req.method === "OPTIONS") {
-    return new Response(null, { headers: corsHeaders });
-  }
+  const cors = handleCors(req);
+  if (cors) return cors;
 
   try {
-    const authHeader = req.headers.get("Authorization");
-    if (!authHeader) {
-      return new Response(JSON.stringify({ error: "No authorization" }), {
-        status: 401,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-
-    const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-    const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-    const sc = createClient(supabaseUrl, serviceKey);
+    const auth = await authenticateWithRateLimit(req, "learning-foundation-engine");
+    if (auth instanceof Response) return auth;
+    const { user, serviceClient: sc } = auth;
 
     const body = await req.json();
     const { organization_id, initiative_id, time_window } = body;
 
-    if (!organization_id) {
-      return new Response(JSON.stringify({ error: "organization_id required" }), {
-        status: 400,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
+    const denied = await requireOrgMembership(sc, user.id, organization_id, { req });
+    if (denied) return denied;
 
     const since = time_window
       ? new Date(Date.now() - time_window * 86400000).toISOString()
@@ -227,7 +214,7 @@ Deno.serve(async (req) => {
       typeCounts[r.learning_type] = (typeCounts[r.learning_type] || 0) + 1;
     });
 
-    return new Response(JSON.stringify({
+    return jsonResponse({
       learning_records_created: created,
       learning_summary: {
         total_signals: records.length,
@@ -235,14 +222,9 @@ Deno.serve(async (req) => {
         time_window_days: time_window || 30,
       },
       high_confidence_adjustments: adjustments.filter((a) => a.confidence >= 0.6),
-    }), {
-      headers: { ...corsHeaders, "Content-Type": "application/json" },
-    });
+    }, 200, req);
   } catch (e: any) {
     console.error("Learning foundation engine error:", e);
-    return new Response(JSON.stringify({ error: e.message }), {
-      status: 500,
-      headers: { ...corsHeaders, "Content-Type": "application/json" },
-    });
+    return errorResponse(e.message || "Unknown error", 500, req);
   }
 });

@@ -1,4 +1,4 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -8,11 +8,17 @@ const corsHeaders = {
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
+  const auth = await authenticateWithRateLimit(req, "product-opportunity-portfolio-governance-engine");
+  if (auth instanceof Response) return auth;
+
   try {
-    const sc = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
+    const sc = auth.serviceClient;
     const body = await req.json();
     const { action, organization_id, ...params } = body;
     if (!organization_id) throw new Error("organization_id required");
+
+    const denied = await requireOrgMembership(sc, auth.user.id, organization_id, { req });
+    if (denied) return denied;
 
     const json = (d: unknown) => new Response(JSON.stringify(d), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
 
@@ -96,7 +102,7 @@ Deno.serve(async (req) => {
     if (action === "review_decision") {
       const { decision_id, status } = params;
       if (!decision_id || !status) throw new Error("decision_id and status required");
-      const { error } = await sc.from("product_opportunity_decisions").update({ decision_status: status, updated_at: new Date().toISOString() }).eq("id", decision_id);
+      const { error } = await sc.from("product_opportunity_decisions").update({ decision_status: status, updated_at: new Date().toISOString() }).eq("id", decision_id).eq("organization_id", organization_id);
       if (error) throw error;
       return json({ success: true });
     }
@@ -120,10 +126,10 @@ Deno.serve(async (req) => {
       const { portfolio_id } = params;
       if (!portfolio_id) throw new Error("portfolio_id required");
       const [portfolio, items, conflicts, decisions] = await Promise.all([
-        sc.from("product_opportunity_portfolios").select("*").eq("id", portfolio_id).single(),
-        sc.from("product_opportunity_portfolio_items").select("*").eq("portfolio_id", portfolio_id),
-        sc.from("product_opportunity_conflicts").select("*").eq("portfolio_id", portfolio_id),
-        sc.from("product_opportunity_decisions").select("*").eq("portfolio_id", portfolio_id),
+        sc.from("product_opportunity_portfolios").select("*").eq("id", portfolio_id).eq("organization_id", organization_id).single(),
+        sc.from("product_opportunity_portfolio_items").select("*").eq("portfolio_id", portfolio_id).eq("organization_id", organization_id),
+        sc.from("product_opportunity_conflicts").select("*").eq("portfolio_id", portfolio_id).eq("organization_id", organization_id),
+        sc.from("product_opportunity_decisions").select("*").eq("portfolio_id", portfolio_id).eq("organization_id", organization_id),
       ]);
       return json({
         portfolio: portfolio.data,
