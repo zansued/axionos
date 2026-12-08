@@ -1,4 +1,5 @@
 import { bootstrapPipeline } from "../_shared/pipeline-bootstrap.ts";
+import { SYSTEM_USER_ID } from "../_shared/auth.ts";
 import { jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { pipelineLog, updateInitiative } from "../_shared/pipeline-helpers.ts";
 
@@ -9,24 +10,33 @@ Deno.serve(async (req) => {
 
   const currentStatus = initiative.stage_status;
 
-  // Check gate permission
-  const { data: hasPermission } = await serviceClient.rpc("has_gate_permission", {
-    _user_id: ctx.userId,
-    _org_id: ctx.organizationId,
-    _stage: currentStatus,
-    _action_type: "approve",
-  });
+  // Check gate permission (fail-closed; internal service_role calls bypass RPC lookup)
+  if (ctx.userId !== SYSTEM_USER_ID) {
+    const { data: hasPermission, error: permErr } = await serviceClient.rpc("has_gate_permission", {
+      _user_id: ctx.userId,
+      _org_id: ctx.organizationId,
+      _stage: currentStatus,
+      _action_type: "approve",
+    });
 
-  if (hasPermission === false) {
-    return errorResponse("Você não tem permissão para aprovar este gate. Contate um administrador.", 403);
+    if (permErr || hasPermission !== true) {
+      if (permErr) {
+        console.error("[pipeline-approve] has_gate_permission RPC error:", permErr.message);
+      }
+      return errorResponse("Você não tem permissão para aprovar este gate. Contate um administrador.", 403, req);
+    }
   }
 
   const approvalMap: Record<string, { field: string; nextStatus: string }> = {
     // Venture Intelligence stages (S01-S05)
-    opportunity_discovered: { field: "approved_at_discovery", nextStatus: "market_signals_analyzing" },
-    market_signals_analyzed: { field: "approved_at_discovery", nextStatus: "product_validating" },
-    product_validated: { field: "approved_at_discovery", nextStatus: "revenue_strategizing" },
+    opportunity_discovered: { field: "approved_at_discovery", nextStatus: "analyzing_market_signals" },
+    market_signals_analyzed: { field: "approved_at_discovery", nextStatus: "validating_product" },
+    product_validated: { field: "approved_at_discovery", nextStatus: "strategizing_revenue" },
     revenue_strategized: { field: "approved_at_discovery", nextStatus: "discovered" },
+    // Legacy Venture Intelligence status keys mapped safely forward
+    market_signals_analyzing: { field: "approved_at_discovery", nextStatus: "market_signals_analyzed" },
+    product_validating: { field: "approved_at_discovery", nextStatus: "product_validated" },
+    revenue_strategizing: { field: "approved_at_discovery", nextStatus: "revenue_strategized" },
     // Project Foundation & Architecture stages
     discovered: { field: "approved_at_discovery", nextStatus: "architecture_ready" },
     architected: { field: "approved_at_planning", nextStatus: "architecture_simulated" },
@@ -52,7 +62,8 @@ Deno.serve(async (req) => {
     ready_to_publish: { field: "approved_at_planning", nextStatus: "published" },
     published: { field: "approved_at_planning", nextStatus: "observability_ready" },
     observability_ready: { field: "approved_at_planning", nextStatus: "analytics_ready" },
-    analytics_ready: { field: "approved_at_planning", nextStatus: "behavior_analyzed" },
+    analytics_ready: { field: "approved_at_planning", nextStatus: "user_behavior_analyzed" },
+    // Legacy key preserved for pre-existing DB rows
     behavior_analyzed: { field: "approved_at_planning", nextStatus: "growth_optimized" },
     growth_optimized: { field: "approved_at_planning", nextStatus: "product_evolved" },
     product_evolved: { field: "approved_at_planning", nextStatus: "architecture_evolved" },
@@ -80,9 +91,13 @@ Deno.serve(async (req) => {
   if (!approval) {
     const terminalStates = ["completed", "archived"];
     if (terminalStates.includes(currentStatus)) {
-      return jsonResponse({ success: true, new_status: currentStatus, message: "Already approved/advanced" });
+      return jsonResponse({ success: true, new_status: currentStatus, message: "Already approved/advanced" }, 200, req);
     }
-    return errorResponse(`Cannot approve at status: ${currentStatus}`, 400);
+    return errorResponse(`Cannot approve at status: ${currentStatus}`, 400, req);
+  }
+
+  if (currentStatus === "ready_to_publish" && approval.nextStatus === "published" && !initiative.repo_url) {
+    return errorResponse("Não é possível aprovar publicação sem repo_url. Execute a publicação no GitHub primeiro.", 400, req);
   }
 
   await updateInitiative(ctx, {
@@ -91,5 +106,5 @@ Deno.serve(async (req) => {
   });
   await pipelineLog(ctx, "pipeline_stage_approved", `Stage aprovado: ${currentStatus} → ${approval.nextStatus}`);
 
-  return jsonResponse({ success: true, previous_status: currentStatus, new_status: approval.nextStatus });
+  return jsonResponse({ success: true, previous_status: currentStatus, new_status: approval.nextStatus }, 200, req);
 });

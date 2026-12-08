@@ -28,6 +28,33 @@ export interface BillingBreakdown {
 
 // Informational only — for display, not billing
 const INFORMATIONAL_COST_PER_1K_TOKENS = 0.002;
+const PAGE_SIZE = 1000;
+
+const REPAIR_STAGES = new Set([
+  "rework",
+  "build_repair",
+  "self_healing",
+  "autonomous_build_repair",
+  "fix_orchestrator",
+]);
+
+async function fetchAllPages<T>(
+  queryPage: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>,
+  label: string,
+): Promise<T[]> {
+  const rows: T[] = [];
+  for (let from = 0; ; from += PAGE_SIZE) {
+    const { data, error } = await queryPage(from, from + PAGE_SIZE - 1);
+    if (error) {
+      console.error(`[billing-calculator] ${label} page failed (from=${from}):`, error.message);
+      break;
+    }
+    if (!data || data.length === 0) break;
+    rows.push(...data);
+    if (data.length < PAGE_SIZE) break;
+  }
+  return rows;
+}
 
 export async function calculateBilling(
   serviceClient: ReturnType<typeof createClient>,
@@ -36,44 +63,80 @@ export async function calculateBilling(
   periodEnd?: Date,
 ): Promise<BillingBreakdown> {
   const start = periodStart ?? (() => {
-    const d = new Date();
-    d.setDate(1);
-    d.setHours(0, 0, 0, 0);
-    return d;
+    const now = new Date();
+    return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1, 0, 0, 0, 0));
   })();
 
   const end = periodEnd ?? new Date();
+  const startIso = start.toISOString();
+  const endIso = end.toISOString();
 
-  // Get initiative IDs for this org (org-scoped)
-  const { data: inits } = await serviceClient
-    .from("initiatives")
-    .select("id")
-    .eq("organization_id", organizationId);
+  // Get initiative IDs for this org (org-scoped, paginated past PostgREST 1000-row ceiling)
+  const inits = await fetchAllPages<{ id: string }>(
+    (from, to) =>
+      serviceClient
+        .from("initiatives")
+        .select("id")
+        .eq("organization_id", organizationId)
+        .order("id", { ascending: true })
+        .range(from, to),
+    "initiatives",
+  );
 
-  const initIds = (inits ?? []).map((i) => i.id);
+  const initIds = inits.map((i) => i.id);
 
-  // Fetch outputs (already org-scoped via organization_id)
-  const { data: outputs } = await serviceClient
-    .from("agent_outputs")
-    .select("id, tokens_used, cost_estimate, model_used, created_at")
-    .eq("organization_id", organizationId)
-    .gte("created_at", start.toISOString())
-    .lte("created_at", end.toISOString());
+  // Fetch outputs (already org-scoped via organization_id, paginated)
+  const allOutputs = await fetchAllPages<{
+    id: string;
+    tokens_used: number | null;
+    cost_estimate: number | null;
+    model_used: string | null;
+    created_at: string;
+  }>(
+    (from, to) =>
+      serviceClient
+        .from("agent_outputs")
+        .select("id, tokens_used, cost_estimate, model_used, created_at")
+        .eq("organization_id", organizationId)
+        .gte("created_at", startIso)
+        .lte("created_at", endIso)
+        .order("id", { ascending: true })
+        .range(from, to),
+    "agent_outputs",
+  );
 
-  const allOutputs = outputs ?? [];
-
-  // Fetch jobs in org-scoped chunks to avoid cross-tenant leakage
-  let allOrgJobs: any[] = [];
+  // Fetch jobs in org-scoped initiative chunks (paginated within each chunk)
+  const allOrgJobs: any[] = [];
   const chunkSize = 100;
   for (let i = 0; i < initIds.length; i += chunkSize) {
     const chunk = initIds.slice(i, i + chunkSize);
-    const { data: jobChunk } = await serviceClient
-      .from("initiative_jobs")
-      .select("id, initiative_id, stage, cost_usd, model, status, created_at")
-      .in("initiative_id", chunk)
-      .gte("created_at", start.toISOString())
-      .lte("created_at", end.toISOString());
-    allOrgJobs = allOrgJobs.concat(jobChunk ?? []);
+    const jobChunk = await fetchAllPages<any>(
+      (from, to) =>
+        serviceClient
+          .from("initiative_jobs")
+          .select("id, initiative_id, stage, cost_usd, model, status, created_at")
+          .in("initiative_id", chunk)
+          .gte("created_at", startIso)
+          .lte("created_at", endIso)
+          .order("id", { ascending: true })
+          .range(from, to),
+      "initiative_jobs",
+    );
+    allOrgJobs.push(...jobChunk);
+  }
+
+  // Deduplicate ~2x execution cost double-counting:
+  // `pipeline-execution-orchestrator` aggregates `workerResult.costUsd` from every completed
+  // `pipeline-execution-worker` (plus any direct non-file subtask costs) into its own
+  // `execution_orchestrator` job row's `cost_usd`. Meanwhile, each worker also writes its own
+  // `execution_worker` row with `cost_usd`. When an initiative has at least one
+  // `execution_orchestrator` row with `cost_usd > 0`, skip `execution_worker` rows from cost
+  // summation while retaining orphaned worker costs for runs where no orchestrator recorded cost.
+  const initsWithOrchestratorCost = new Set<string>();
+  for (const j of allOrgJobs) {
+    if (j.stage === "execution_orchestrator" && (Number(j.cost_usd) || 0) > 0 && j.initiative_id) {
+      initsWithOrchestratorCost.add(j.initiative_id);
+    }
   }
 
   // Aggregate
@@ -84,30 +147,37 @@ export async function calculateBilling(
   const cost_by_model: Record<string, number> = {};
   let repair_runs = 0;
   let repair_cost = 0;
+  let job_cost = 0;
 
   allOrgJobs.forEach((j) => {
-    const cost = Number(j.cost_usd) || 0;
-    cost_by_stage[j.stage] = (cost_by_stage[j.stage] || 0) + cost;
+    const isDuplicateWorkerCost =
+      j.stage === "execution_worker" &&
+      j.initiative_id &&
+      initsWithOrchestratorCost.has(j.initiative_id);
 
-    if (j.model) {
-      cost_by_model[j.model] = (cost_by_model[j.model] || 0) + cost;
+    const cost = isDuplicateWorkerCost ? 0 : (Number(j.cost_usd) || 0);
+
+    if (!isDuplicateWorkerCost) {
+      job_cost += cost;
+      cost_by_stage[j.stage] = (cost_by_stage[j.stage] || 0) + cost;
+
+      if (j.model) {
+        cost_by_model[j.model] = (cost_by_model[j.model] || 0) + cost;
+      }
     }
 
-    if (j.stage === "rework" || j.stage === "build_repair" || j.stage === "self_healing") {
+    if (REPAIR_STAGES.has(j.stage)) {
       repair_runs++;
       repair_cost += cost;
     }
   });
-
-  // Primary cost source: sum of all job costs (already includes token costs)
-  const job_cost = allOrgJobs.reduce((s, j) => s + (Number(j.cost_usd) || 0), 0);
 
   const deployJobs = allOrgJobs.filter((j) =>
     ["publish", "deploy"].includes(j.stage) && j.status === "success"
   );
 
   return {
-    // Single source of truth: job-level recorded costs
+    // Single source of truth: deduplicated job-level recorded costs
     estimated_monthly_cost: job_cost,
     token_cost_informational,
     job_cost,

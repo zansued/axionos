@@ -152,18 +152,23 @@ Deno.serve(async (req) => {
 });
 
 async function fetchExecutionRecords(supabase: any, organizationId: string): Promise<ExecutionRecord[]> {
-  const { data: jobs } = await supabase
+  const { data: jobs, error } = await supabase
     .from("initiative_jobs")
-    .select("stage, status, cost_usd, duration_ms, created_at")
-    .eq("status", "completed")
+    .select("stage, status, cost_usd, duration_ms, created_at, initiatives!inner(organization_id)")
+    .eq("initiatives.organization_id", organizationId)
+    .eq("status", "success")
     .order("created_at", { ascending: false })
     .limit(500);
 
+  if (error) {
+    console.error("[platform-intelligence-engine] fetchExecutionRecords error:", error.message);
+    return [];
+  }
   if (!jobs || jobs.length === 0) return [];
 
   return jobs.map((j: any) => ({
     stage: j.stage || "unknown",
-    status: j.status === "completed" ? "success" : "failed",
+    status: j.status === "success" ? "success" : "failed",
     cost_usd: Number(j.cost_usd || 0),
     duration_ms: j.duration_ms || 0,
     context_class: "general",
@@ -174,7 +179,7 @@ async function fetchExecutionRecords(supabase: any, organizationId: string): Pro
     had_validation_failure: false,
     had_human_review: false,
     deploy_attempted: j.stage?.includes("deploy") || false,
-    deploy_succeeded: j.stage?.includes("deploy") && j.status === "completed",
+    deploy_succeeded: Boolean(j.stage?.includes("deploy") && j.status === "success"),
   }));
 }
 

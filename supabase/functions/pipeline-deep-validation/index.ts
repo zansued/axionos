@@ -1,6 +1,7 @@
 import { bootstrapPipeline } from "../_shared/pipeline-bootstrap.ts";
 import { jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { callAI } from "../_shared/ai-client.ts";
+import { safeParseAIJson } from "../_shared/text-encoding.ts";
 import { pipelineLog, updateInitiative, createJob, completeJob, failJob } from "../_shared/pipeline-helpers.ts";
 import { generateBrainContext, getBrainNodes, getBrainEdges, getPreventionRules } from "../_shared/brain-helpers.ts";
 
@@ -28,6 +29,7 @@ interface DeepError {
 }
 
 Deno.serve(async (req) => {
+  const startTime = Date.now();
   const result = await bootstrapPipeline(req, "pipeline-deep-validation");
   if (result instanceof Response) return result;
   const { initiative, ctx, serviceClient, apiKey, user } = result;
@@ -48,8 +50,10 @@ Deno.serve(async (req) => {
     const storyIds = stories.map((s: any) => s.id);
     const { data: phases } = await serviceClient.from("story_phases").select("id").in("story_id", storyIds);
     const phaseIds = (phases || []).map((p: any) => p.id);
-    const { data: subtasks } = await serviceClient.from("story_subtasks")
-      .select("id, file_path, file_type, output").in("phase_id", phaseIds);
+    const subtasks = phaseIds.length > 0
+      ? (await serviceClient.from("story_subtasks")
+          .select("id, file_path, file_type, output").in("phase_id", phaseIds)).data || []
+      : [];
 
     // Build virtual filesystem
     const virtualFS: Record<string, { content: string; fileType: string | null }> = {};
@@ -82,9 +86,35 @@ Deno.serve(async (req) => {
 
     const fileCount = Object.keys(virtualFS).length;
     if (fileCount === 0) {
-      await pipelineLog(ctx, "deep_validation_skip", "Nenhum arquivo gerado encontrado — pulando deep validation");
-      if (jobId) await completeJob(ctx, jobId, { passed: true, total_files: 0, skipped: "no_files", errors_count: 0, warnings_count: 0 }, { model: "none", costUsd: 0, durationMs: 0 });
-      return jsonResponse({ success: true, passed: true, total_files: 0, errors_count: 0, warnings_count: 0, message: "Nenhum arquivo gerado — execute o pipeline de execução primeiro" });
+      await pipelineLog(ctx, "deep_validation_skip", "Nenhum arquivo gerado encontrado — deep validation falhou (0 arquivos)");
+      const existingProgress =
+        initiative.execution_progress && typeof initiative.execution_progress === "object"
+          ? (initiative.execution_progress as Record<string, unknown>)
+          : {};
+      await updateInitiative(ctx, {
+        stage_status: "validating",
+        execution_progress: {
+          ...existingProgress,
+          deep_validation_errors: [{
+            file: "project",
+            line: null,
+            column: null,
+            message: "Nenhum arquivo gerado encontrado para validação profunda",
+            category: "build",
+            severity: "error",
+            suggestion: "Execute o pipeline de execução antes de rodar deep validation",
+          }],
+          deep_validation_passed: false,
+          deep_validation_at: new Date().toISOString(),
+        },
+      });
+      if (jobId) await completeJob(ctx, jobId, {
+        passed: false, total_files: 0, skipped: "no_files", errors_count: 1, warnings_count: 0,
+      }, { model: "none", costUsd: 0, durationMs: Date.now() - startTime });
+      return jsonResponse({
+        success: true, passed: false, total_files: 0, errors_count: 1, warnings_count: 0,
+        message: "Nenhum arquivo gerado — execute o pipeline de execução primeiro",
+      }, 200, req);
     }
 
     // ── Fetch Brain graph for cross-referencing ──
@@ -124,10 +154,17 @@ Retorne APENAS JSON:
     );
     totalTokens += importResult.tokens; totalCost += importResult.costUsd;
 
-    try {
-      const importAnalysis = JSON.parse(importResult.content);
+    const importParsed = safeParseAIJson<any>(importResult.content);
+    if (importParsed.ok && importParsed.data && typeof importParsed.data === "object") {
+      const importAnalysis = importParsed.data;
       for (const err of (importAnalysis.errors || [])) {
-        allErrors.push({ ...err, column: null, severity: err.severity || "error", suggestion: err.suggestion || null });
+        allErrors.push({
+          ...err,
+          column: null,
+          category: err.category || "import",
+          severity: err.severity || "error",
+          suggestion: err.suggestion || null,
+        });
       }
       for (const pkg of (importAnalysis.missing_packages || [])) {
         allErrors.push({
@@ -137,7 +174,15 @@ Retorne APENAS JSON:
           suggestion: `Adicionar "${pkg}" às dependencies no package.json`,
         });
       }
-    } catch {}
+    } else {
+      const parseErr = importParsed.ok ? "Resposta JSON não é um objeto" : importParsed.error;
+      allErrors.push({
+        file: "import_analysis", line: null, column: null,
+        message: `Falha ao interpretar análise de imports da IA (fail-closed): ${parseErr}`,
+        category: "import", severity: "error",
+        suggestion: "Re-executar deep validation",
+      });
+    }
 
     // ═══ PHASE 2: Type Consistency (cross-file) ═══
     const typeContext = buildTypeAnalysisContext(virtualFS);
@@ -162,12 +207,26 @@ Retorne APENAS JSON:
     );
     totalTokens += typeResult.tokens; totalCost += typeResult.costUsd;
 
-    try {
-      const typeAnalysis = JSON.parse(typeResult.content);
-      for (const err of (typeAnalysis.errors || [])) {
-        allErrors.push({ ...err, column: null, suggestion: err.suggestion || null });
+    const typeParsed = safeParseAIJson<any>(typeResult.content);
+    if (typeParsed.ok && typeParsed.data && typeof typeParsed.data === "object") {
+      for (const err of (typeParsed.data.errors || [])) {
+        allErrors.push({
+          ...err,
+          column: null,
+          category: err.category || "type",
+          severity: err.severity || "error",
+          suggestion: err.suggestion || null,
+        });
       }
-    } catch {}
+    } else {
+      const parseErr = typeParsed.ok ? "Resposta JSON não é um objeto" : typeParsed.error;
+      allErrors.push({
+        file: "type_analysis", line: null, column: null,
+        message: `Falha ao interpretar análise de tipos da IA (fail-closed): ${parseErr}`,
+        category: "type", severity: "error",
+        suggestion: "Re-executar deep validation",
+      });
+    }
 
     // ═══ PHASE 3: Build Graph & Config Validation ═══
     const configFiles = ["package.json", "tsconfig.json", "vite.config.ts", "index.html", "src/main.tsx", "src/App.tsx"];
@@ -209,12 +268,26 @@ Retorne APENAS JSON:
       );
       totalTokens += buildResult.tokens; totalCost += buildResult.costUsd;
 
-      try {
-        const buildAnalysis = JSON.parse(buildResult.content);
-        for (const err of (buildAnalysis.errors || [])) {
-          allErrors.push({ ...err, column: null, suggestion: err.suggestion || null });
+      const buildParsed = safeParseAIJson<any>(buildResult.content);
+      if (buildParsed.ok && buildParsed.data && typeof buildParsed.data === "object") {
+        for (const err of (buildParsed.data.errors || [])) {
+          allErrors.push({
+            ...err,
+            column: null,
+            category: err.category || "config",
+            severity: err.severity || "error",
+            suggestion: err.suggestion || null,
+          });
         }
-      } catch {}
+      } else {
+        const parseErr = buildParsed.ok ? "Resposta JSON não é um objeto" : buildParsed.error;
+        allErrors.push({
+          file: "build_config_analysis", line: null, column: null,
+          message: `Falha ao interpretar validação de configuração de build da IA (fail-closed): ${parseErr}`,
+          category: "config", severity: "error",
+          suggestion: "Re-executar deep validation",
+        });
+      }
     }
 
     // ═══ PHASE 4: Prevention Rules Check ═══
@@ -230,12 +303,26 @@ Retorne APENAS JSON:
       );
       totalTokens += preventionResult.tokens; totalCost += preventionResult.costUsd;
 
-      try {
-        const prevention = JSON.parse(preventionResult.content);
-        for (const v of (prevention.violations || [])) {
-          allErrors.push({ ...v, column: null, suggestion: v.suggestion || null });
+      const preventionParsed = safeParseAIJson<any>(preventionResult.content);
+      if (preventionParsed.ok && preventionParsed.data && typeof preventionParsed.data === "object") {
+        for (const v of (preventionParsed.data.violations || [])) {
+          allErrors.push({
+            ...v,
+            column: null,
+            category: v.category || "build",
+            severity: v.severity || "warning",
+            suggestion: v.suggestion || null,
+          });
         }
-      } catch {}
+      } else {
+        const parseErr = preventionParsed.ok ? "Resposta JSON não é um objeto" : preventionParsed.error;
+        allErrors.push({
+          file: "prevention_rules_analysis", line: null, column: null,
+          message: `Falha ao interpretar verificação de regras de prevenção da IA (fail-closed): ${parseErr}`,
+          category: "build", severity: "error",
+          suggestion: "Re-executar deep validation",
+        });
+      }
     }
 
     // ── Aggregate results ──
@@ -243,23 +330,22 @@ Retorne APENAS JSON:
     const warnings = allErrors.filter(e => e.severity === "warning");
     const passed = errors.length === 0;
 
-    // Store errors for Fix Loop consumption
-    if (!passed) {
-      await updateInitiative(ctx, {
-        execution_progress: {
-          deep_validation_errors: errors.slice(0, 50),
-          deep_validation_warnings: warnings.slice(0, 20),
-          deep_validation_passed: false,
-          deep_validation_at: new Date().toISOString(),
-        },
-      });
-    }
+    // Merge into existing execution_progress instead of overwriting the entire JSONB object
+    const existingProgress =
+      initiative.execution_progress && typeof initiative.execution_progress === "object"
+        ? (initiative.execution_progress as Record<string, unknown>)
+        : {};
 
-    // Update initiative status
-    if (passed) {
-      await updateInitiative(ctx, { stage_status: "ready_to_publish" });
-    }
-    // If not passed, stay in "validating" — Fix Loop will handle
+    await updateInitiative(ctx, {
+      stage_status: passed ? "ready_to_publish" : "validating",
+      execution_progress: {
+        ...existingProgress,
+        deep_validation_errors: passed ? [] : errors.slice(0, 50),
+        deep_validation_warnings: warnings.slice(0, 20),
+        deep_validation_passed: passed,
+        deep_validation_at: new Date().toISOString(),
+      },
+    });
 
     if (jobId) await completeJob(ctx, jobId, {
       total_files: fileCount,
@@ -268,7 +354,7 @@ Retorne APENAS JSON:
       passed,
       errors: errors.slice(0, 30),
       warnings: warnings.slice(0, 15),
-    }, { model: "routed", costUsd: totalCost, durationMs: 0 });
+    }, { model: "routed", costUsd: totalCost, durationMs: Date.now() - startTime });
 
     await pipelineLog(ctx, "deep_validation_complete",
       `Deep Static Analysis: ${fileCount} arquivos, ${errors.length} erros, ${warnings.length} warnings${passed ? " ✅" : " ❌"}`,
@@ -282,10 +368,10 @@ Retorne APENAS JSON:
       errors: errors.slice(0, 50),
       warnings: warnings.slice(0, 20),
       job_id: jobId,
-    });
+    }, 200, req);
   } catch (e) {
     if (jobId) await failJob(ctx, jobId, e instanceof Error ? e.message : "Unknown error");
-    return errorResponse(e instanceof Error ? e.message : "Unknown error");
+    return errorResponse(e instanceof Error ? e.message : "Unknown error", 500, req);
   }
 });
 

@@ -598,43 +598,45 @@ const AI_REVIEW_TOOL = {
 } as const;
 
 function getAiReviewProviderChain(): AiReviewProvider[] {
-  const openaiKey = Deno.env.get("OPENAI_API_KEY") || "";
-  const deepseekKey = Deno.env.get("DEEPSEEK_API_KEY") || "";
-  const lovableKey = Deno.env.get("LOVABLE_API_KEY") || "";
+  const openaiKey = Deno.env.get("OPENAI_API_KEY")?.trim() || "";
+  const deepseekKey = Deno.env.get("DEEPSEEK_API_KEY")?.trim() || "";
+  const lovableKey = Deno.env.get("LOVABLE_API_KEY")?.trim() || "";
 
   const providers: AiReviewProvider[] = [];
 
-  // Lovable Gateway FIRST — always available, cheapest models
-  if (lovableKey) {
-    providers.push({
-      label: "lovable_gateway_flash",
-      url: "https://ai.gateway.lovable.dev/v1/chat/completions",
-      key: lovableKey,
-      model: "google/gemini-2.5-flash-lite",
-    });
-    providers.push({
-      label: "lovable_gateway_gemini",
-      url: "https://ai.gateway.lovable.dev/v1/chat/completions",
-      key: lovableKey,
-      model: "google/gemini-2.5-flash",
-    });
-  }
-
-  if (deepseekKey) {
-    providers.push({
-      label: "deepseek",
-      url: "https://api.deepseek.com/chat/completions",
-      key: deepseekKey,
-      model: "deepseek-chat",
-    });
-  }
-
+  // 1. OpenAI (primary high-confidence governance engine)
   if (openaiKey) {
     providers.push({
       label: "openai",
       url: "https://api.openai.com/v1/chat/completions",
       key: openaiKey,
-      model: "gpt-5-mini",
+      model: Deno.env.get("OPENAI_MODEL_FAST")?.trim() || "gpt-5-mini",
+    });
+  }
+
+  // 2. DeepSeek (direct economy failover)
+  if (deepseekKey) {
+    providers.push({
+      label: "deepseek",
+      url: "https://api.deepseek.com/v1/chat/completions",
+      key: deepseekKey,
+      model: Deno.env.get("DEEPSEEK_MODEL_FAST")?.trim() || "deepseek-chat",
+    });
+  }
+
+  // 3. Lovable Gateway (last resort — explicit OpenAI models, never Gemini)
+  if (lovableKey) {
+    providers.push({
+      label: "lovable_gateway_nano",
+      url: "https://ai.gateway.lovable.dev/v1/chat/completions",
+      key: lovableKey,
+      model: "openai/gpt-5-nano",
+    });
+    providers.push({
+      label: "lovable_gateway_mini",
+      url: "https://ai.gateway.lovable.dev/v1/chat/completions",
+      key: lovableKey,
+      model: "openai/gpt-5-mini",
     });
   }
 

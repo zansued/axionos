@@ -1,5 +1,5 @@
 import { handleCors, jsonResponse, errorResponse, notFoundOrForbiddenResponse } from "../_shared/cors.ts";
-import { requireWebhookOrServiceRole } from "../_shared/auth.ts";
+import { requireWebhookOrServiceRole, SYSTEM_USER_ID } from "../_shared/auth.ts";
 import { isValidUuid } from "../_shared/url-safety.ts";
 import { callAI } from "../_shared/ai-client.ts";
 import { pipelineLog, createJob, completeJob, failJob } from "../_shared/pipeline-helpers.ts";
@@ -36,6 +36,7 @@ interface CIWebhookPayload {
   repo_name: string;
   run_id: string;
   commit_sha: string;
+  base_branch?: string;
 }
 
 Deno.serve(async (req) => {
@@ -56,7 +57,7 @@ Deno.serve(async (req) => {
     // Derive and verify organization_id from the initiatives table instead of trusting payload
     const { data: initiativeRecord } = await serviceClient
       .from("initiatives")
-      .select("id, organization_id")
+      .select("id, organization_id, execution_progress")
       .eq("id", payload.initiative_id)
       .maybeSingle();
     if (!initiativeRecord) {
@@ -68,9 +69,12 @@ Deno.serve(async (req) => {
       return notFoundOrForbiddenResponse("Initiative", req);
     }
 
+    const existingProgress =
+      (initiativeRecord.execution_progress as Record<string, unknown>) || {};
+
     const ctx: PipelineContext = {
       serviceClient,
-      userId: "system",
+      userId: SYSTEM_USER_ID,
       initiativeId: payload.initiative_id,
       organizationId,
     };
@@ -86,9 +90,14 @@ Deno.serve(async (req) => {
         `CI passed: npm install + tsc + vite build OK (${payload.duration_ms}ms)`,
         { repo: `${payload.repo_owner}/${payload.repo_name}`, run_id: payload.run_id });
 
-      // Mark initiative as fully validated
+      // Mark initiative as fully validated (merge into existing execution_progress)
       await serviceClient.from("initiatives").update({
-        execution_progress: { ci_status: "success", ci_run_id: payload.run_id, ci_passed_at: new Date().toISOString() },
+        execution_progress: {
+          ...existingProgress,
+          ci_status: "success",
+          ci_run_id: payload.run_id,
+          ci_passed_at: new Date().toISOString(),
+        },
       }).eq("id", payload.initiative_id);
 
       if (jobId) await completeJob(ctx, jobId, {
@@ -110,9 +119,10 @@ Deno.serve(async (req) => {
         `CI ${err.category} error at ${err.file}:${err.line || "?"}`, `Fix: ${err.message}`);
     }
 
-    // Store errors in initiative for Fix Orchestrator
+    // Store errors in initiative for Fix Orchestrator (merge into existing execution_progress)
     await serviceClient.from("initiatives").update({
       execution_progress: {
+        ...existingProgress,
         ci_errors: errors.slice(0, 50),
         ci_build_log: payload.build_log?.slice(0, 5000),
         ci_status: "failed",
@@ -147,9 +157,14 @@ Deno.serve(async (req) => {
           ci_run_id: payload.run_id,
           owner: payload.repo_owner,
           repo: payload.repo_name,
+          ...(payload.base_branch ? { base_branch: payload.base_branch } : {}),
         }),
       });
 
+      if (!orchResp.ok) {
+        const errText = await orchResp.text().catch(() => "");
+        throw new Error(`pipeline-fix-orchestrator HTTP ${orchResp.status}: ${errText.slice(0, 300)}`);
+      }
       const orchResult = await orchResp.json();
       await pipelineLog(ctx, "fix_swarm_triggered",
         `Fix Orchestrator triggered: ${orchResult.files_fixed || 0} fixes, PR: ${orchResult.pr_url || "pending"}`,

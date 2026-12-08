@@ -1,5 +1,6 @@
-import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
+import { handleCors, jsonResponse, errorResponse, notFoundOrForbiddenResponse } from "../_shared/cors.ts";
 import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
+import { isValidUuid } from "../_shared/url-safety.ts";
 
 Deno.serve(async (req) => {
   const cors = handleCors(req);
@@ -15,6 +16,21 @@ Deno.serve(async (req) => {
 
     const denied = await requireOrgMembership(sc, user.id, organization_id, { req });
     if (denied) return denied;
+
+    if (initiative_id) {
+      if (!isValidUuid(initiative_id)) {
+        return errorResponse("Invalid initiative_id", 400, req);
+      }
+      const { data: initRow, error: initErr } = await sc
+        .from("initiatives")
+        .select("id")
+        .eq("id", initiative_id)
+        .eq("organization_id", organization_id)
+        .maybeSingle();
+      if (initErr || !initRow) {
+        return notFoundOrForbiddenResponse("Initiative", req);
+      }
+    }
 
     const since = time_window
       ? new Date(Date.now() - time_window * 86400000).toISOString()
@@ -125,10 +141,11 @@ Deno.serve(async (req) => {
       });
     }
 
-    // ─── 4. Learn from stage executions (jobs) ───
+    // ─── 4. Learn from stage executions (jobs) — strictly scoped to organization_id ───
     let jobsQuery = sc
       .from("initiative_jobs")
-      .select("*")
+      .select("id, initiative_id, stage, status, duration_ms, cost_usd, created_at, initiatives!inner(organization_id)")
+      .eq("initiatives.organization_id", organization_id)
       .gte("created_at", since)
       .order("created_at", { ascending: false })
       .limit(300);

@@ -182,6 +182,14 @@ export function validateTransition(
   // Same status = idempotent no-op, always allowed
   if (from === to) return { allowed: true };
 
+  // Terminal states cannot transition to any other state (including universal targets)
+  if (isTerminalStatus(from)) {
+    return {
+      allowed: false,
+      reason: `Cannot transition from terminal status "${from}" to "${to}"`,
+    };
+  }
+
   // Universal targets
   if (UNIVERSAL_TARGETS.has(to)) return { allowed: true };
 
@@ -213,6 +221,7 @@ export function validateTransition(
  * Get all valid next statuses from a given status.
  */
 export function getValidNextStatuses(from: string): string[] {
+  if (isTerminalStatus(from)) return [];
   const direct = TRANSITIONS[from] || [];
   return [...direct, ...Array.from(UNIVERSAL_TARGETS)];
 }

@@ -1,13 +1,13 @@
 /**
  * Semantic Cache Engine — AI Efficiency Layer
  *
- * Vector-based cache that avoids redundant LLM calls.
- * Generates embedding of incoming prompt, searches for similar
- * cached prompts, and returns cached response if similarity > 0.92.
+ * Tenant-scoped vector-based cache that avoids redundant LLM calls.
+ * Checks exact SHA-256 hash before generating an embedding via
+ * `embedding-helpers.ts`, then returns a cached response if similarity > 0.92.
  */
 
-import { createClient } from "npm:@supabase/supabase-js@2";
-import { getAIConfig } from "./ai-client.ts";
+import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
+import { generateEmbedding } from "./embedding-helpers.ts";
 
 export interface CacheHit {
   hit: true;
@@ -25,8 +25,9 @@ export interface CacheMiss {
 
 export type CacheResult = CacheHit | CacheMiss;
 
-const EMBEDDING_DIM = 768;
 const SIMILARITY_THRESHOLD = 0.92;
+
+let cachedServiceClient: SupabaseClient | null = null;
 
 /**
  * Generate a collision-resistant SHA-256 hash for a prompt string.
@@ -41,80 +42,16 @@ async function hashPrompt(text: string): Promise<string> {
 }
 
 /**
- * Generate embedding for prompt using lightweight model.
+ * Get module-level singleton Supabase service client for cache operations.
  */
-async function generatePromptEmbedding(
-  text: string,
-  apiKey: string,
-): Promise<number[]> {
-  const config = getAIConfig();
-  const effectiveKey = config.key || apiKey;
-
-  try {
-    const resp = await fetch(config.url, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${effectiveKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: config.model, // Uses cheapest available model via router
-        messages: [
-          {
-            role: "system",
-            content: `Output ONLY a JSON array of exactly ${EMBEDDING_DIM} floats between -1 and 1 representing the semantic meaning of the input. Focus on: intent, stage, domain, complexity, key entities. No other text.`,
-          },
-          { role: "user", content: text.slice(0, 3000) },
-        ],
-        temperature: 0,
-        max_tokens: 8000,
-      }),
-    });
-
-    if (resp.ok) {
-      const data = await resp.json();
-      const content = data.choices?.[0]?.message?.content || "";
-      const match = content.match(/\[[\s\S]*\]/);
-      if (match) {
-        const parsed = JSON.parse(match[0]);
-        if (Array.isArray(parsed) && parsed.length === EMBEDDING_DIM) {
-          const norm = Math.sqrt(parsed.reduce((s: number, v: number) => s + v * v, 0)) || 1;
-          return parsed.map((v: number) => v / norm);
-        }
-      }
-    }
-  } catch (e) {
-    console.warn("[semantic-cache] Embedding generation failed:", e);
+function getServiceClient(): SupabaseClient {
+  if (!cachedServiceClient) {
+    cachedServiceClient = createClient(
+      Deno.env.get("SUPABASE_URL")!,
+      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
+    );
   }
-
-  // Fallback: deterministic hash embedding
-  return hashEmbedding(text);
-}
-
-function hashEmbedding(text: string): number[] {
-  const emb = new Array(EMBEDDING_DIM).fill(0);
-  const words = text.toLowerCase().split(/\W+/).filter(w => w.length > 2);
-  for (const word of words) {
-    let h = 0;
-    for (let i = 0; i < word.length; i++) {
-      h = ((h << 5) - h + word.charCodeAt(i)) & 0xffffffff;
-    }
-    for (let d = 0; d < EMBEDDING_DIM; d++) {
-      emb[((h >>> 0) + d * 31) % EMBEDDING_DIM] += Math.sin(h + d) * 0.1;
-    }
-  }
-  const norm = Math.sqrt(emb.reduce((s: number, v: number) => s + v * v, 0)) || 1;
-  return emb.map((v: number) => v / norm);
-}
-
-/**
- * Get Supabase service client for cache operations.
- */
-function getServiceClient() {
-  return createClient(
-    Deno.env.get("SUPABASE_URL")!,
-    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
-  );
+  return cachedServiceClient;
 }
 
 /**
@@ -165,7 +102,7 @@ export async function lookupCache(
     };
   }
 
-  const embedding = await generatePromptEmbedding(prompt, apiKey);
+  const embedding = await generateEmbedding(prompt, apiKey);
   const vectorStr = `[${embedding.join(",")}]`;
 
   // Tenant-scoped vector similarity search
@@ -180,11 +117,15 @@ export async function lookupCache(
     const best = matches[0];
     const { data: row } = await client
       .from("ai_prompt_cache")
-      .select("hit_count")
+      .select("hit_count, tokens_saved")
       .eq("id", best.id)
       .eq("organization_id", orgId)
       .maybeSingle();
     const nextHits = (typeof row?.hit_count === "number" ? row.hit_count : 0) + 1;
+    const tokensSaved =
+      typeof row?.tokens_saved === "number"
+        ? row.tokens_saved
+        : (typeof best.tokens_saved === "number" ? best.tokens_saved : 0);
 
     await client
       .from("ai_prompt_cache")
@@ -197,7 +138,7 @@ export async function lookupCache(
       response: best.response,
       similarity: best.similarity,
       cacheId: best.id,
-      tokensSaved: 0,
+      tokensSaved,
     };
   }
 

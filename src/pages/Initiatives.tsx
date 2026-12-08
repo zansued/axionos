@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useState, useEffect, useCallback } from "react";
+import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { AppLayout } from "@/components/AppLayout";
 import { ArrowLeft } from "lucide-react";
 import { useAuth } from "@/contexts/AuthContext";
@@ -27,16 +28,107 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { exportToPDF } from "@/lib/export-utils";
 
+const ACTIVE_PROCESSING_STATUSES = new Set<string>([
+  "in_progress",
+  "running",
+  "discovering",
+  "comprehending",
+  "architecting",
+  "simulating_architecture",
+  "validating_preventive",
+  "planning_bootstrap",
+  "scaffolding",
+  "simulating_modules",
+  "analyzing_dependencies",
+  "bootstrapping_schema",
+  "provisioning_db",
+  "analyzing_domain",
+  "generating_data_model",
+  "synthesizing_logic",
+  "generating_api",
+  "generating_ui",
+  "forming_squad",
+  "planning",
+  "validating",
+  "repairing_build",
+  "publishing",
+  "deploying",
+  "learning_system",
+  "opportunity_discovering",
+  "analyzing_market_signals",
+  "validating_product",
+  "strategizing_revenue",
+  "observing_product",
+  "analyzing_product_metrics",
+  "analyzing_user_behavior",
+  "optimizing_growth",
+  "evolving_product",
+  "evolving_architecture",
+  "managing_portfolio",
+  "evolving_system",
+]);
+
+function isStageActivelyProcessing(stageStatus: string | null | undefined): boolean {
+  return Boolean(stageStatus && ACTIVE_PROCESSING_STATUSES.has(stageStatus));
+}
+
 export default function Initiatives() {
   const { user } = useAuth();
   const { currentOrg } = useOrg();
   const { toast } = useToast();
   const queryClient = useQueryClient();
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const { runStage, rollbackToStage, getRunningStage } = usePipeline();
+  const { id: routeId } = useParams<{ id?: string }>();
+  const navigate = useNavigate();
+  const location = useLocation();
+  const [selectedId, setSelectedIdState] = useState<string | null>(routeId ?? null);
+  const [initialIdea, setInitialIdea] = useState<string | undefined>(undefined);
+  const [openWizardOnSeed, setOpenWizardOnSeed] = useState(false);
+  const { runStage, rollbackToStage, getRunningStage, isRunning } = usePipeline();
   const { t, locale } = useI18n();
 
-  
+  // Keep selectedId in sync with `/builder/projects/:id`
+  useEffect(() => {
+    setSelectedIdState(routeId ?? null);
+  }, [routeId]);
+
+  const setSelectedId = useCallback(
+    (nextId: string | null) => {
+      setSelectedIdState(nextId);
+      if (nextId) {
+        navigate(`/builder/projects/${nextId}`);
+      } else {
+        navigate("/builder/projects");
+      }
+    },
+    [navigate]
+  );
+
+  // Consume idea seeded from LandingPage (`sessionStorage`) or Onboarding (`location.state`)
+  useEffect(() => {
+    const navState = location.state as
+      | { ideaText?: string; template?: string; vertical?: string }
+      | null;
+    if (navState?.ideaText && navState.ideaText.trim()) {
+      const parts = [navState.ideaText.trim()];
+      if (navState.vertical) parts.push(`Vertical: ${navState.vertical}`);
+      if (navState.template) parts.push(`Template: ${navState.template}`);
+      setInitialIdea(parts.join("\n"));
+      setOpenWizardOnSeed(true);
+      navigate(location.pathname, { replace: true, state: null });
+      return;
+    }
+
+    const storedIdea = sessionStorage.getItem("axion_initial_idea");
+    if (storedIdea && storedIdea.trim()) {
+      setInitialIdea(storedIdea.trim());
+      setOpenWizardOnSeed(true);
+      sessionStorage.removeItem("axion_initial_idea");
+    }
+  }, [location.state, location.pathname, navigate]);
+
+  const handleInitialConsumed = useCallback(() => {
+    setOpenWizardOnSeed(false);
+  }, []);
 
   const { data: initiatives = [], isLoading } = useQuery({
     queryKey: ["initiatives", currentOrg?.id],
@@ -52,18 +144,20 @@ export default function Initiatives() {
     },
     enabled: !!currentOrg,
     refetchInterval: (query) => {
-      // Poll every 5s when any initiative is in a processing state
+      // Poll every 5s ONLY when an initiative is actively executing (not idle at human gates)
       const inits = query.state.data as any[] | undefined;
       if (!inits) return false;
       const hasProcessing = inits.some(
-        (i) => i.stage_status && !["draft", "completed", "deployed", "deploy_failed", "ready_to_publish", "published", "repair_failed", "system_evolved", "portfolio_managed"].includes(i.stage_status)
+        (i) => isRunning(i.id) || isStageActivelyProcessing(i.stage_status)
       );
       return hasProcessing ? 5000 : false;
     },
   });
 
-  const selectedInitiative = initiatives.find((i: any) => i.id === selectedId);
-  const selectedIsProcessing = selectedInitiative && selectedInitiative.stage_status && !["draft", "completed", "deployed", "deploy_failed", "ready_to_publish", "published", "repair_failed", "system_evolved", "portfolio_managed"].includes(selectedInitiative.stage_status);
+  const selected = initiatives.find((i: any) => i.id === selectedId);
+  const selectedIsProcessing = Boolean(
+    selected && (isRunning(selected.id) || isStageActivelyProcessing(selected.stage_status))
+  );
 
   const { data: jobs = [] } = useQuery({
     queryKey: ["initiative-jobs", selectedId],
@@ -171,7 +265,6 @@ export default function Initiatives() {
     enabled: !!currentOrg,
   });
 
-  const selected = initiatives.find((i: any) => i.id === selectedId);
   const runningStage = selectedId ? getRunningStage(selectedId) : null;
   const { breaches } = useSLABreaches(initiatives);
 
@@ -235,8 +328,11 @@ export default function Initiatives() {
               </DropdownMenu>
             )}
             <InitiativeWizard
-              onSubmit={(brief) => createMutation.mutate(brief)}
+              onSubmit={(brief) => createMutation.mutateAsync(brief)}
               isPending={createMutation.isPending}
+              initialIdea={initialIdea}
+              initialOpen={openWizardOnSeed}
+              onInitialConsumed={handleInitialConsumed}
             />
           </div>
         </div>

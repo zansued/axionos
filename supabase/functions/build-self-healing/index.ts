@@ -1,5 +1,5 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
+import { requireWebhookOrServiceRole, SYSTEM_USER_ID } from "../_shared/auth.ts";
 import { callAI } from "../_shared/ai-client.ts";
 import { pipelineLog, createJob, completeJob, failJob } from "../_shared/pipeline-helpers.ts";
 import { recordError, generateBrainContext, upsertPreventionRule } from "../_shared/brain-helpers.ts";
@@ -457,15 +457,9 @@ Deno.serve(async (req) => {
   if (cors) return cors;
 
   try {
-    const authHeader = req.headers.get("Authorization");
-    const webhookSecret = Deno.env.get("SYNKRAIOS_WEBHOOK_SECRET");
-    const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
-
-    if (webhookSecret && authHeader === `Bearer ${webhookSecret}`) { /* OK */ }
-    else if (serviceRoleKey && authHeader === `Bearer ${serviceRoleKey}`) { /* OK */ }
-    else { return errorResponse("Unauthorized", 401); }
-
-    const serviceClient = createClient(Deno.env.get("SUPABASE_URL")!, serviceRoleKey!);
+    const auth = requireWebhookOrServiceRole(req);
+    if (auth instanceof Response) return auth;
+    const { serviceClient } = auth;
     const body = await req.json();
     const {
       initiative_id,
@@ -477,12 +471,12 @@ Deno.serve(async (req) => {
     } = body;
 
     if (!initiative_id || !organization_id) {
-      return errorResponse("initiative_id and organization_id required", 400);
+      return errorResponse("initiative_id and organization_id required", 400, req);
     }
 
     const ctx: PipelineContext = {
       serviceClient,
-      userId: "system",
+      userId: SYSTEM_USER_ID,
       initiativeId: initiative_id,
       organizationId: organization_id,
     };

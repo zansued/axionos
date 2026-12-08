@@ -25,7 +25,7 @@ export function BuilderRoutes() {
       <Route path="/builder/kanban" element={<ProtectedRoute><Kanban /></ProtectedRoute>} />
       <Route path="/builder/code" element={<ProtectedRoute><CodeExplorer /></ProtectedRoute>} />
       <Route path="/builder/artifacts" element={<ProtectedRoute><Artifacts /></ProtectedRoute>} />
-      <Route path="/builder/projects/:id" element={<ProtectedRoute><ProjectDetail /></ProtectedRoute>} />
+      <Route path="/builder/projects/:id" element={<ProtectedRoute><Initiatives /></ProtectedRoute>} />
 
       {/* Agents */}
       <Route path="/builder/agents" element={<ProtectedRoute><Agents /></ProtectedRoute>} />

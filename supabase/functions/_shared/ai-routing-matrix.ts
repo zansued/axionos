@@ -71,6 +71,7 @@ export const CANONICAL_MODELS = {
   GPT5_MINI: "gpt-5-mini",
   GPT5_4: "gpt-5.4",
   GPT5_NANO: "gpt-5-nano",
+  TEXT_EMBEDDING_3_SMALL: "text-embedding-3-small",
 
   // Gateway-prefixed variants (for Lovable AI Gateway)
   GATEWAY_GPT5_MINI: "openai/gpt-5-mini",
@@ -169,18 +170,18 @@ export const ROUTING_MATRIX: Record<TaskClass, RoutingMatrixEntry> = {
     taskClass: "embedding_generation",
     description: "Generate embeddings for semantic search",
     examples: ["embed text", "vectorize content"],
-    defaultProvider: "deepseek",
-    defaultModel: CANONICAL_MODELS.DEEPSEEK_CHAT,
+    defaultProvider: "openai",
+    defaultModel: CANONICAL_MODELS.TEXT_EMBEDDING_3_SMALL,
     gatewayModel: CANONICAL_MODELS.GATEWAY_GPT5_NANO,
-    fallbackProvider: "openai",
-    fallbackModel: CANONICAL_MODELS.GPT5_MINI,
+    fallbackProvider: null,
+    fallbackModel: null,
     premiumModel: null,
     tier: "economy",
     complexity: "low",
     structureStrictness: "low",
     costSensitivity: "high",
     reliabilityRequirement: "low",
-    notes: "Utility task, cost-optimize aggressively.",
+    notes: "Uses OpenAI text-embedding-3-small (768d) via /v1/embeddings. Local deterministic hashEmbedding is used when OPENAI_API_KEY is absent.",
   },
 
   prompt_compression: {
@@ -427,8 +428,12 @@ export const STAGE_TASK_MAP: Record<string, TaskClass> = {
   "prompt-compression": "prompt_compression",
 
   // Balanced stages
+  discovery: "drafting",
+  squad: "drafting",
+  planning: "drafting",
   prd: "drafting",
   stories: "drafting",
+  execution: "code_generation",
   data_model_generation: "code_generation",
   ui_generation: "code_generation",
   code_generation: "code_generation",
@@ -436,12 +441,21 @@ export const STAGE_TASK_MAP: Record<string, TaskClass> = {
   "workspace-analysis": "workspace_analysis",
   "post-deploy": "workspace_analysis",
   "adoption-analysis": "workspace_analysis",
+  publish: "workspace_analysis",
 
   // High Confidence stages
   architecture: "architecture_reasoning",
+  "architecture.system": "architecture_reasoning",
+  "architecture.data": "architecture_reasoning",
+  "architecture.api": "strict_structured_output",
+  "architecture.dependencies": "architecture_reasoning",
   domain_model: "architecture_reasoning",
   business_logic: "code_refactor",
   api_generation: "strict_structured_output",
+  validation: "strict_structured_output",
+  deep_validation: "governance_recommendation",
+  fix_orchestrator: "code_refactor",
+  "autonomous-build-repair": "code_refactor",
   "pipeline-architecture": "architecture_reasoning",
   "pipeline-deep-validation": "governance_recommendation",
   "architecture-evolution": "architecture_reasoning",
@@ -574,7 +588,21 @@ export interface RoutingObservabilityRecord {
 // §8  Cost Estimation
 // ─────────────────────────────────────────────
 
-/** Cost per token by model (approximate, in USD) */
+/** Cost per 1M tokens separated into input and output rates (USD) */
+export const MODEL_INPUT_OUTPUT_COST_PER_M: Record<string, { input: number; output: number }> = {
+  [CANONICAL_MODELS.DEEPSEEK_CHAT]: { input: 0.27, output: 1.10 },
+  [CANONICAL_MODELS.DEEPSEEK_REASONER]: { input: 0.55, output: 2.19 },
+  [CANONICAL_MODELS.GPT5_NANO]: { input: 0.05, output: 0.40 },
+  [CANONICAL_MODELS.GPT5_MINI]: { input: 0.25, output: 2.00 },
+  [CANONICAL_MODELS.GPT5_4]: { input: 2.50, output: 10.00 },
+  [CANONICAL_MODELS.GATEWAY_GPT5_NANO]: { input: 0.05, output: 0.40 },
+  [CANONICAL_MODELS.GATEWAY_GPT5_MINI]: { input: 0.25, output: 2.00 },
+  [CANONICAL_MODELS.GATEWAY_GPT5_4]: { input: 2.50, output: 10.00 },
+  "gpt-5.2": { input: 2.50, output: 10.00 },
+  [CANONICAL_MODELS.TEXT_EMBEDDING_3_SMALL]: { input: 0.02, output: 0 },
+};
+
+/** Cost per token by model (blended fallback when split usage is unavailable, in USD) */
 export const MODEL_COST_PER_TOKEN: Record<string, number> = {
   [CANONICAL_MODELS.DEEPSEEK_CHAT]: 0.00000027,        // ~$0.27/M
   [CANONICAL_MODELS.DEEPSEEK_REASONER]: 0.00000055,     // ~$0.55/M
@@ -584,11 +612,32 @@ export const MODEL_COST_PER_TOKEN: Record<string, number> = {
   [CANONICAL_MODELS.GATEWAY_GPT5_NANO]: 0.0000003,
   [CANONICAL_MODELS.GATEWAY_GPT5_MINI]: 0.0000006,
   [CANONICAL_MODELS.GATEWAY_GPT5_4]: 0.000003,
+  [CANONICAL_MODELS.TEXT_EMBEDDING_3_SMALL]: 0.00000002,
 };
 
-export function estimateTokenCost(model: string, tokens: number): number {
+export function estimateTokenCost(
+  model: string,
+  tokens: number,
+  promptTokens?: number,
+  completionTokens?: number,
+): number {
   // Normalize gateway prefix
-  const normalized = model.replace("openai/", "");
+  const normalized = model.replace(/^openai\//, "");
+
+  if (
+    typeof promptTokens === "number" &&
+    Number.isFinite(promptTokens) &&
+    promptTokens >= 0 &&
+    typeof completionTokens === "number" &&
+    Number.isFinite(completionTokens) &&
+    completionTokens >= 0
+  ) {
+    const splitRates = MODEL_INPUT_OUTPUT_COST_PER_M[model] || MODEL_INPUT_OUTPUT_COST_PER_M[normalized];
+    if (splitRates) {
+      return (promptTokens * splitRates.input + completionTokens * splitRates.output) / 1_000_000;
+    }
+  }
+
   const perToken = MODEL_COST_PER_TOKEN[model] || MODEL_COST_PER_TOKEN[normalized] || 0.000001;
   return tokens * perToken;
 }

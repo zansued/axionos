@@ -159,6 +159,10 @@ export async function persistReview(
 
 // ── CI Workflow generation ──
 
+function yamlSingleQuote(value: string): string {
+  return `'${String(value ?? "").replace(/'/g, "''")}'`;
+}
+
 export function generateCIWorkflow(
   supabaseUrl: string,
   initiativeId: string,
@@ -183,25 +187,43 @@ jobs:
 
       - name: Install dependencies
         id: install
-        run: npm install --legacy-peer-deps 2>&1 | tee /tmp/install.log
+        shell: bash
+        run: |
+          set -o pipefail
+          npm install --legacy-peer-deps 2>&1 | tee /tmp/install.log
         continue-on-error: true
 
       - name: TypeScript check
         id: typecheck
         if: steps.install.outcome == 'success'
-        run: npx tsc --noEmit 2>&1 | tee /tmp/tsc.log
+        shell: bash
+        run: |
+          set -o pipefail
+          npx tsc --noEmit 2>&1 | tee /tmp/tsc.log
         continue-on-error: true
 
       - name: Build
         id: build
         if: steps.typecheck.outcome == 'success'
-        run: npx vite build 2>&1 | tee /tmp/build.log
+        shell: bash
+        run: |
+          set -o pipefail
+          npx vite build 2>&1 | tee /tmp/build.log
         continue-on-error: true
 
       - name: Parse errors and notify
         if: always()
+        shell: bash
         env:
-          WEBHOOK_SECRET: \${{ secrets.SYNKRAIOS_WEBHOOK_SECRET }}
+          WEBHOOK_SECRET: \${{ secrets.AXIONOS_WEBHOOK_SECRET || secrets.SYNKRAIOS_WEBHOOK_SECRET }}
+          WEBHOOK_URL: ${yamlSingleQuote(webhookUrl)}
+          INITIATIVE_ID: ${yamlSingleQuote(initiativeId)}
+          ORGANIZATION_ID: ${yamlSingleQuote(organizationId)}
+          REPO_OWNER: \${{ github.repository_owner }}
+          REPO_NAME: \${{ github.event.repository.name }}
+          BASE_BRANCH: \${{ github.ref_name }}
+          RUN_ID: \${{ github.run_id }}
+          COMMIT_SHA: \${{ github.sha }}
         run: |
           STATUS="success"
           ERRORS="[]"
@@ -209,32 +231,64 @@ jobs:
 
           if [ "\${{ steps.install.outcome }}" != "success" ]; then
             STATUS="failure"
-            BUILD_LOG=$(cat /tmp/install.log 2>/dev/null | tail -50)
-            ERRORS=$(echo "$BUILD_LOG" | grep -i "ERR\!" | head -10 | jq -R -s 'split("\n") | map(select(length > 0)) | map({file: "package.json", line: null, column: null, message: ., category: "dependency"})' 2>/dev/null || echo "[]")
+            BUILD_LOG=$(tail -n 100 /tmp/install.log 2>/dev/null || true)
+            ERRORS=$({ printf '%s\\n' "$BUILD_LOG" | grep -i 'ERR!' || true; } | jq -R -s 'split("\\n") | map(gsub("\\r$"; "")) | map(select(length > 0)) | .[:20] | map({file: "package.json", line: null, column: null, message: ., category: "dependency"})' 2>/dev/null || echo '[]')
           elif [ "\${{ steps.typecheck.outcome }}" != "success" ]; then
             STATUS="failure"
-            BUILD_LOG=$(cat /tmp/tsc.log 2>/dev/null | tail -100)
-            ERRORS=$(echo "$BUILD_LOG" | grep -E "^src/" | head -20 | jq -R -s 'split("\n") | map(select(length > 0)) | map({file: "tsc", line: null, column: null, message: ., category: "typescript"})' 2>/dev/null || echo "[]")
+            BUILD_LOG=$(tail -n 150 /tmp/tsc.log 2>/dev/null || true)
+            ERRORS=$({ grep -E '^.+\\([0-9]+,[0-9]+\\): error TS[0-9]+: .+$' /tmp/tsc.log 2>/dev/null || true; } | jq -R -s 'split("\\n") | map(gsub("\\r$"; "")) | map(select(length > 0)) | .[:30] | map(try (capture("^(?<file>.+)\\\\((?<line>[0-9]+),(?<column>[0-9]+)\\\\): error (?<code>TS[0-9]+): (?<msg>.+)$") | {file: .file, line: (.line | tonumber), column: (.column | tonumber), message: (.code + ": " + .msg), category: "typescript"}) catch {file: "tsconfig.json", line: null, column: null, message: ., category: "typescript"})' 2>/dev/null || echo '[]')
+            if [ "$ERRORS" = "[]" ] || [ -z "$ERRORS" ]; then
+              ERRORS=$({ printf '%s\\n' "$BUILD_LOG" | grep -i 'error TS' || true; } | jq -R -s 'split("\\n") | map(gsub("\\r$"; "")) | map(select(length > 0)) | .[:20] | map({file: "tsconfig.json", line: null, column: null, message: ., category: "typescript"})' 2>/dev/null || echo '[]')
+            fi
           elif [ "\${{ steps.build.outcome }}" != "success" ]; then
             STATUS="failure"
-            BUILD_LOG=$(cat /tmp/build.log 2>/dev/null | tail -50)
-            ERRORS=$(echo "$BUILD_LOG" | grep -i "error" | head -10 | jq -R -s 'split("\n") | map(select(length > 0)) | map({file: "vite.config.ts", line: null, column: null, message: ., category: "build"})' 2>/dev/null || echo "[]")
+            BUILD_LOG=$(tail -n 100 /tmp/build.log 2>/dev/null || true)
+            ERRORS=$({ printf '%s\\n' "$BUILD_LOG" | grep -i 'error' || true; } | jq -R -s 'split("\\n") | map(gsub("\\r$"; "")) | map(select(length > 0)) | .[:20] | map({file: "vite.config.ts", line: null, column: null, message: ., category: "build"})' 2>/dev/null || echo '[]')
           fi
 
-          curl -s -X POST "${webhookUrl}" \
-            -H "Authorization: Bearer $WEBHOOK_SECRET" \
-            -H "Content-Type: application/json" \
-            -d "{
-              \"initiative_id\": \"${initiativeId}\",
-              \"organization_id\": \"${organizationId}\",
-              \"status\": \"$STATUS\",
-              \"errors\": $ERRORS,
-              \"build_log\": $(echo "$BUILD_LOG" | jq -R -s '.'),
-              \"duration_ms\": 0,
-              \"repo_owner\": \"\${{ github.repository_owner }}\",
-              \"repo_name\": \"\${{ github.event.repository.name }}\",
-              \"run_id\": \"\${{ github.run_id }}\",
-              \"commit_sha\": \"\${{ github.sha }}\"
-            }"
+          if [ -z "$ERRORS" ] || ! printf '%s' "$ERRORS" | jq -e 'type == "array"' >/dev/null 2>&1; then
+            ERRORS="[]"
+          fi
+
+          if [ -z "$WEBHOOK_SECRET" ]; then
+            echo "::warning::AXIONOS_WEBHOOK_SECRET is not configured; skipping webhook notification."
+            exit 0
+          fi
+
+          PAYLOAD=$(jq -n \\
+            --arg initiative_id "$INITIATIVE_ID" \\
+            --arg organization_id "$ORGANIZATION_ID" \\
+            --arg status "$STATUS" \\
+            --argjson errors "$ERRORS" \\
+            --arg build_log "$BUILD_LOG" \\
+            --argjson duration_ms 0 \\
+            --arg repo_owner "$REPO_OWNER" \\
+            --arg repo_name "$REPO_NAME" \\
+            --arg base_branch "$BASE_BRANCH" \\
+            --arg run_id "$RUN_ID" \\
+            --arg commit_sha "$COMMIT_SHA" \\
+            '{
+              initiative_id: $initiative_id,
+              organization_id: $organization_id,
+              status: $status,
+              errors: $errors,
+              build_log: $build_log,
+              duration_ms: $duration_ms,
+              repo_owner: $repo_owner,
+              repo_name: $repo_name,
+              base_branch: $base_branch,
+              run_id: $run_id,
+              commit_sha: $commit_sha
+            }')
+
+          CURL_EXIT=0
+          HTTP_CODE=$(printf '%s' "$PAYLOAD" | curl -sS -o /tmp/webhook_resp.txt -w '%{http_code}' -X POST "$WEBHOOK_URL" \\
+            -H "Authorization: Bearer $WEBHOOK_SECRET" \\
+            -H "Content-Type: application/json" \\
+            --data-binary @-) || CURL_EXIT=$?
+          if [ "$CURL_EXIT" -ne 0 ] || [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+            echo "::error::Webhook notification failed (curl_exit=$CURL_EXIT, http_status=$HTTP_CODE)"
+            exit 1
+          fi
 `;
 }

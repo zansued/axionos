@@ -19,17 +19,13 @@ import {
   type ProviderName,
   type ComplexityLevel,
   type RoutingMatrixEntry,
-  ROUTING_MATRIX,
-  STAGE_TASK_MAP,
   CANONICAL_MODELS,
-  ROUTING_CONFIG,
   DEFAULT_ESCALATION_POLICY,
   TIER_COST_MULTIPLIER,
   TIER_CONFIDENCE_MAP,
   resolveRoute,
   taskClassForStage,
   getModelTier as matrixGetModelTier,
-  estimateTokenCost,
 } from "./ai-routing-matrix.ts";
 
 // Re-export types for consumers
@@ -69,27 +65,36 @@ export interface RoutingResult {
 // ─────────────────────────────────────────────
 
 function getProviderEnv() {
+  const openaiFastEnv = Deno.env.get("OPENAI_MODEL_FAST")?.trim() || "";
+  const openaiStrongEnv = Deno.env.get("OPENAI_MODEL_STRONG")?.trim() || "";
+  const deepseekFastEnv = Deno.env.get("DEEPSEEK_MODEL_FAST")?.trim() || "";
+  const deepseekStrongEnv = Deno.env.get("DEEPSEEK_MODEL_STRONG")?.trim() || "";
+
   return {
     openai: {
-      key: Deno.env.get("OPENAI_API_KEY") || "",
+      key: Deno.env.get("OPENAI_API_KEY")?.trim() || "",
       url: "https://api.openai.com/v1/chat/completions",
-      modelConfidence: Deno.env.get("OPENAI_MODEL_FAST") || CANONICAL_MODELS.GPT5_MINI,
-      modelPremium: Deno.env.get("OPENAI_MODEL_STRONG") || CANONICAL_MODELS.GPT5_4,
+      fastOverride: openaiFastEnv,
+      strongOverride: openaiStrongEnv,
+      modelConfidence: openaiFastEnv || CANONICAL_MODELS.GPT5_MINI,
+      modelPremium: openaiStrongEnv || CANONICAL_MODELS.GPT5_4,
     },
     deepseek: {
-      key: Deno.env.get("DEEPSEEK_API_KEY") || "",
+      key: Deno.env.get("DEEPSEEK_API_KEY")?.trim() || "",
       url: "https://api.deepseek.com/v1/chat/completions",
-      modelEconomy: Deno.env.get("DEEPSEEK_MODEL_FAST") || CANONICAL_MODELS.DEEPSEEK_CHAT,
-      modelReasoner: Deno.env.get("DEEPSEEK_MODEL_STRONG") || CANONICAL_MODELS.DEEPSEEK_REASONER,
+      fastOverride: deepseekFastEnv,
+      strongOverride: deepseekStrongEnv,
+      modelEconomy: deepseekFastEnv || CANONICAL_MODELS.DEEPSEEK_CHAT,
+      modelReasoner: deepseekStrongEnv || CANONICAL_MODELS.DEEPSEEK_REASONER,
     },
     pollinations: {
       enabled: (Deno.env.get("POLLINATIONS_ENABLED") === "true") && DEFAULT_ESCALATION_POLICY.pollinations.enabled,
-      key: Deno.env.get("POLLINATIONS_API_KEY") || "",
+      key: Deno.env.get("POLLINATIONS_API_KEY")?.trim() || "",
       url: "https://text.pollinations.ai/openai",
       budgetCap: parseInt(Deno.env.get("POLLINATIONS_BUDGET_CAP") || String(DEFAULT_ESCALATION_POLICY.pollinations.dailyBudgetCap), 10),
     },
     lovable: {
-      key: Deno.env.get("LOVABLE_API_KEY") || "",
+      key: Deno.env.get("LOVABLE_API_KEY")?.trim() || "",
       url: "https://ai.gateway.lovable.dev/v1/chat/completions",
     },
   };
@@ -104,24 +109,109 @@ function isAvailable(provider: ProviderName): boolean {
   }
 }
 
-/** Resolve provider config for a specific model requirement */
-function buildConfig(provider: ProviderName, model: string, matrixEntry: RoutingMatrixEntry): ProviderConfig {
+function gatewayModelForTier(tier: RoutingTier, matrixEntry: RoutingMatrixEntry): string {
+  switch (tier) {
+    case "economy":
+      return CANONICAL_MODELS.GATEWAY_GPT5_NANO;
+    case "balanced":
+      return matrixEntry.gatewayModel;
+    case "high_confidence":
+      return CANONICAL_MODELS.GATEWAY_GPT5_MINI;
+    case "premium":
+      return CANONICAL_MODELS.GATEWAY_GPT5_4;
+  }
+}
+
+/** Map a direct model name to a Lovable Gateway model identifier (never Gemini, never bare deepseek-*). */
+function toGatewayModel(model: string, tier: RoutingTier, matrixEntry: RoutingMatrixEntry): string {
+  if (model.startsWith("openai/")) return model;
+  if (model.startsWith("deepseek")) {
+    if (model.includes("reasoner") || tier === "premium") {
+      return CANONICAL_MODELS.GATEWAY_GPT5_4;
+    }
+    return gatewayModelForTier(tier, matrixEntry);
+  }
+  if (model === CANONICAL_MODELS.GPT5_4) {
+    return CANONICAL_MODELS.GATEWAY_GPT5_4;
+  }
+  if (model.startsWith("gpt-") || /^o[134]($|-)/i.test(model)) {
+    return `openai/${model}`;
+  }
+  return gatewayModelForTier(tier, matrixEntry);
+}
+
+function defaultModelForProvider(
+  provider: ProviderName,
+  tier: RoutingTier,
+  tierOverridden: boolean,
+): string {
+  switch (provider) {
+    case "openai":
+      if (tier === "economy") return CANONICAL_MODELS.GPT5_NANO;
+      if (tier === "premium") return CANONICAL_MODELS.GPT5_4;
+      if (tier === "high_confidence") {
+        return tierOverridden ? CANONICAL_MODELS.GPT5_4 : CANONICAL_MODELS.GPT5_MINI;
+      }
+      return CANONICAL_MODELS.GPT5_MINI;
+    case "deepseek":
+      return tier === "high_confidence" || tier === "premium"
+        ? CANONICAL_MODELS.DEEPSEEK_REASONER
+        : CANONICAL_MODELS.DEEPSEEK_CHAT;
+    case "pollinations":
+      return "openai";
+  }
+}
+
+/** Resolve provider config for a specific model requirement, honoring env model overrides unless preserveExactModel is true. */
+function buildConfig(
+  provider: ProviderName,
+  model: string,
+  matrixEntry: RoutingMatrixEntry,
+  tier?: RoutingTier,
+  preserveExactModel = false,
+): ProviderConfig {
   const env = getProviderEnv();
+  const effectiveTier = tier ?? matrixEntry.tier;
+  const isStrongTier = effectiveTier === "high_confidence" || effectiveTier === "premium";
 
   switch (provider) {
     case "openai":
       if (env.openai.key) {
-        return { url: env.openai.url, key: env.openai.key, model };
+        if (preserveExactModel || model === CANONICAL_MODELS.TEXT_EMBEDDING_3_SMALL) {
+          return { url: env.openai.url, key: env.openai.key, model };
+        }
+        const resolvedModel = isStrongTier
+          ? (env.openai.strongOverride || model)
+          : (env.openai.fastOverride || model);
+        return { url: env.openai.url, key: env.openai.key, model: resolvedModel };
       }
       // Fall through to Lovable Gateway with explicit OpenAI model
-      return { url: env.lovable.url, key: env.lovable.key, model: matrixEntry.gatewayModel };
+      return {
+        url: env.lovable.url,
+        key: env.lovable.key,
+        model: preserveExactModel
+          ? toGatewayModel(model, effectiveTier, matrixEntry)
+          : gatewayModelForTier(effectiveTier, matrixEntry),
+      };
 
     case "deepseek":
       if (env.deepseek.key) {
-        return { url: env.deepseek.url, key: env.deepseek.key, model };
+        if (preserveExactModel) {
+          return { url: env.deepseek.url, key: env.deepseek.key, model };
+        }
+        const resolvedModel = isStrongTier
+          ? (env.deepseek.strongOverride || model)
+          : (env.deepseek.fastOverride || model);
+        return { url: env.deepseek.url, key: env.deepseek.key, model: resolvedModel };
       }
-      // No DeepSeek key: use Lovable Gateway with OpenAI model (never Gemini)
-      return { url: env.lovable.url, key: env.lovable.key, model: matrixEntry.gatewayModel };
+      // No DeepSeek key: use Lovable Gateway with OpenAI model (never Gemini or bare deepseek-*)
+      return {
+        url: env.lovable.url,
+        key: env.lovable.key,
+        model: preserveExactModel
+          ? toGatewayModel(model, effectiveTier, matrixEntry)
+          : gatewayModelForTier(effectiveTier, matrixEntry),
+      };
 
     case "pollinations":
       return { url: env.pollinations.url, key: env.pollinations.key, model: "openai" };
@@ -192,20 +282,88 @@ export interface RouteOptions {
  */
 export function routeRequest(options: RouteOptions = {}): RoutingResult {
   const { stage, forceTier, forceProvider, forceModel, systemPrompt = "", userPrompt = "" } = options;
+  const env = getProviderEnv();
 
-  // 1. Forced model bypass
+  // 1. Forced model bypass (never clobber explicit forceModel with env overrides;
+  //    when provider key is missing and routed via Lovable Gateway, map to openai/*)
   if (forceModel) {
-    const provider = detectProviderFromModel(forceModel);
+    const requestedProvider = detectProviderFromModel(forceModel);
     const matrixEntry = resolveRoute(options.taskClass || "generic");
-    const config = buildConfig(provider, forceModel, matrixEntry);
-    config.model = forceModel; // ensure exact model
+    const effectiveTier = forceTier || matrixEntry.tier;
+
+    if (isAvailable(requestedProvider)) {
+      const config = buildConfig(requestedProvider, forceModel, matrixEntry, effectiveTier, true);
+      return {
+        primary: config,
+        metadata: {
+          provider: requestedProvider,
+          model: config.model,
+          tier: effectiveTier,
+          taskClass: options.taskClass || "generic",
+          complexity: "medium",
+          reason: `Forced model: ${forceModel}`,
+          confidenceTarget: TIER_CONFIDENCE_MAP[effectiveTier],
+          fallbackUsed: false,
+          estimatedCostMultiplier: TIER_COST_MULTIPLIER[effectiveTier],
+        },
+      };
+    }
+
+    if (env.lovable.key) {
+      const gwModel = toGatewayModel(forceModel, effectiveTier, matrixEntry);
+      return {
+        primary: { url: env.lovable.url, key: env.lovable.key, model: gwModel },
+        metadata: {
+          provider: "openai",
+          model: gwModel,
+          tier: effectiveTier,
+          taskClass: options.taskClass || "generic",
+          complexity: "medium",
+          reason: `Forced model: ${forceModel} (${requestedProvider} key missing, routed via gateway as ${gwModel})`,
+          confidenceTarget: TIER_CONFIDENCE_MAP[effectiveTier],
+          fallbackUsed: true,
+          estimatedCostMultiplier: TIER_COST_MULTIPLIER[effectiveTier],
+        },
+      };
+    }
+
+    // No gateway key either: fall back to any available direct provider if present
+    const altDirect: ProviderName[] = (["openai", "deepseek", "pollinations"] as ProviderName[])
+      .filter((p) => p !== requestedProvider && isAvailable(p));
+    if (altDirect.length > 0) {
+      const altProvider = altDirect[0];
+      const altModel = defaultModelForProvider(altProvider, effectiveTier, Boolean(forceTier));
+      const config = buildConfig(altProvider, altModel, matrixEntry, effectiveTier, false);
+      return {
+        primary: config,
+        metadata: {
+          provider: altProvider,
+          model: config.model,
+          tier: effectiveTier,
+          taskClass: options.taskClass || "generic",
+          complexity: "medium",
+          reason: `Forced model: ${forceModel} (${requestedProvider} unavailable, fallback to ${altProvider})`,
+          confidenceTarget: TIER_CONFIDENCE_MAP[effectiveTier],
+          fallbackUsed: true,
+          estimatedCostMultiplier: TIER_COST_MULTIPLIER[effectiveTier],
+        },
+      };
+    }
+
+    // No keys configured at all — return gateway placeholder with safe openai/* model
+    const gwModel = toGatewayModel(forceModel, effectiveTier, matrixEntry);
     return {
-      primary: config,
+      primary: { url: env.lovable.url, key: "", model: gwModel },
       metadata: {
-        provider, model: forceModel, tier: "balanced",
-        taskClass: options.taskClass || "generic", complexity: "medium",
-        reason: `Forced model: ${forceModel}`, confidenceTarget: "medium",
-        fallbackUsed: false, estimatedCostMultiplier: 0.5,
+        provider: "openai",
+        model: gwModel,
+        tier: effectiveTier,
+        taskClass: options.taskClass || "generic",
+        complexity: "medium",
+        reason: `Forced model: ${forceModel} (no API keys configured)`,
+        confidenceTarget: TIER_CONFIDENCE_MAP[effectiveTier],
+        fallbackUsed: false,
+        estimatedCostMultiplier: TIER_COST_MULTIPLIER[effectiveTier],
       },
     };
   }
@@ -219,15 +377,17 @@ export function routeRequest(options: RouteOptions = {}): RoutingResult {
   // 3. Resolve from canonical matrix
   const matrixEntry = resolveRoute(taskClass);
 
-  // 4. Determine tier (forced or from matrix)
+  // 4. Determine tier (forced, matrix, or heuristic complexity analysis)
   let tier: RoutingTier;
   let complexity: ComplexityLevel;
   let reason: string;
+  let tierOverridden = false;
 
   if (forceTier) {
     tier = forceTier;
     complexity = tier === "economy" ? "low" : tier === "balanced" ? "medium" : tier === "high_confidence" ? "high" : "critical";
     reason = `Forced tier: ${forceTier}`;
+    tierOverridden = true;
   } else if (taskClass !== "generic") {
     tier = matrixEntry.tier;
     complexity = matrixEntry.complexity;
@@ -237,52 +397,108 @@ export function routeRequest(options: RouteOptions = {}): RoutingResult {
     complexity = analysis.level;
     tier = complexityToTier(complexity);
     reason = analysis.reason;
+    tierOverridden = tier !== matrixEntry.tier;
   }
 
-  // 5. Provider selection from matrix + availability
-  let selectedProvider = matrixEntry.defaultProvider;
-  let selectedModel = matrixEntry.defaultModel;
-  let fallbackProvider = matrixEntry.fallbackProvider;
-  let fallbackModel = matrixEntry.fallbackModel;
+  // 5. Provider & model selection honoring forceTier and complexity upgrades
+  let selectedProvider: ProviderName = matrixEntry.defaultProvider;
+  let selectedModel: string = matrixEntry.defaultModel;
+  let fallbackProvider: ProviderName | null = matrixEntry.fallbackProvider;
+  let fallbackModel: string | null = matrixEntry.fallbackModel;
 
-  // Force provider override
+  if (tierOverridden) {
+    if (tier === "economy") {
+      selectedProvider = "deepseek";
+      selectedModel = CANONICAL_MODELS.DEEPSEEK_CHAT;
+      fallbackProvider = "openai";
+      fallbackModel = CANONICAL_MODELS.GPT5_NANO;
+    } else if (tier === "high_confidence" || tier === "premium") {
+      selectedProvider = "openai";
+      selectedModel = CANONICAL_MODELS.GPT5_4;
+      fallbackProvider = "deepseek";
+      fallbackModel = CANONICAL_MODELS.DEEPSEEK_REASONER;
+    }
+    // "balanced" keeps matrixEntry defaults (with env overrides applied in buildConfig)
+  }
+
+  // Explicit forceProvider override (when available)
   if (forceProvider && isAvailable(forceProvider)) {
     selectedProvider = forceProvider;
-    if (forceProvider === "openai") {
-      selectedModel = tier === "premium" ? CANONICAL_MODELS.GPT5_4 : CANONICAL_MODELS.GPT5_MINI;
-    } else if (forceProvider === "deepseek") {
-      selectedModel = tier === "high_confidence" || tier === "premium"
-        ? CANONICAL_MODELS.DEEPSEEK_REASONER : CANONICAL_MODELS.DEEPSEEK_CHAT;
+    selectedModel = defaultModelForProvider(forceProvider, tier, tierOverridden);
+    if (fallbackProvider === forceProvider && fallbackModel === selectedModel) {
+      fallbackProvider = null;
+      fallbackModel = null;
     }
   }
 
-  // If default provider unavailable, swap to fallback
-  if (!isAvailable(selectedProvider) && fallbackProvider && isAvailable(fallbackProvider)) {
-    selectedProvider = fallbackProvider;
-    selectedModel = fallbackModel || CANONICAL_MODELS.GPT5_MINI;
-    fallbackProvider = null;
-    fallbackModel = null;
-    reason += " (primary unavailable, using fallback)";
+  // 6. Single-key & unavailable-provider fallback chain:
+  //    matrix fallbackProvider → any other available direct provider → Lovable Gateway
+  let fallbackUsed = false;
+  if (!isAvailable(selectedProvider)) {
+    const unavailablePrimary = selectedProvider;
+    if (fallbackProvider && isAvailable(fallbackProvider)) {
+      selectedProvider = fallbackProvider;
+      selectedModel = fallbackModel || defaultModelForProvider(fallbackProvider, tier, tierOverridden);
+      fallbackProvider = null;
+      fallbackModel = null;
+      fallbackUsed = true;
+      reason += ` (${unavailablePrimary} unavailable, using fallback ${selectedProvider})`;
+    } else {
+      const otherDirect = (["openai", "deepseek", "pollinations"] as ProviderName[])
+        .find((p) => p !== unavailablePrimary && isAvailable(p));
+      if (otherDirect) {
+        selectedProvider = otherDirect;
+        selectedModel = defaultModelForProvider(otherDirect, tier, tierOverridden);
+        fallbackProvider = null;
+        fallbackModel = null;
+        fallbackUsed = true;
+        reason += ` (${unavailablePrimary} unavailable, using available provider ${otherDirect})`;
+      } else {
+        fallbackProvider = null;
+        fallbackModel = null;
+        if (env.lovable.key) {
+          fallbackUsed = true;
+          reason += ` (${unavailablePrimary} unavailable, using lovable gateway)`;
+        }
+      }
+    }
   }
 
-  const primary = buildConfig(selectedProvider, selectedModel, matrixEntry);
-  const fallback = fallbackProvider
-    ? buildConfig(fallbackProvider, fallbackModel || CANONICAL_MODELS.GPT5_MINI, matrixEntry)
-    : undefined;
+  const primary = buildConfig(selectedProvider, selectedModel, matrixEntry, tier);
+  const resolvedProvider: ProviderName = primary.url === env.lovable.url ? "openai" : selectedProvider;
+
+  // Only populate fallback when an alternative provider is genuinely available with a distinct target
+  let fallback: ProviderConfig | undefined;
+  let resolvedFallbackProvider: ProviderName | undefined;
+
+  if (fallbackProvider && isAvailable(fallbackProvider)) {
+    const fbModel = fallbackModel || defaultModelForProvider(fallbackProvider, tier, false);
+    const fbTier: RoutingTier =
+      fbModel === CANONICAL_MODELS.GPT5_NANO
+        ? "economy"
+        : fbModel === CANONICAL_MODELS.GPT5_MINI || fbModel === CANONICAL_MODELS.DEEPSEEK_CHAT
+          ? "balanced"
+          : tier;
+    const candidate = buildConfig(fallbackProvider, fbModel, matrixEntry, fbTier);
+    if (candidate.key && (candidate.url !== primary.url || candidate.model !== primary.model)) {
+      fallback = candidate;
+      resolvedFallbackProvider = fallbackProvider;
+    }
+  }
 
   return {
     primary,
     fallback,
     metadata: {
-      provider: selectedProvider,
+      provider: resolvedProvider,
       model: primary.model,
       tier,
       taskClass,
       complexity,
       reason,
       confidenceTarget: TIER_CONFIDENCE_MAP[tier],
-      fallbackUsed: false,
-      fallbackProvider: fallbackProvider || undefined,
+      fallbackUsed,
+      fallbackProvider: resolvedFallbackProvider,
       estimatedCostMultiplier: TIER_COST_MULTIPLIER[tier],
     },
   };

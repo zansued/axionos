@@ -1,6 +1,7 @@
 import { handleCors, jsonResponse, errorResponse, notFoundOrForbiddenResponse } from "../_shared/cors.ts";
-import { requireWebhookOrServiceRole } from "../_shared/auth.ts";
+import { requireWebhookOrServiceRole, SYSTEM_USER_ID } from "../_shared/auth.ts";
 import { isValidUuid } from "../_shared/url-safety.ts";
+import { base64ToUtf8, safeParseAIJson } from "../_shared/text-encoding.ts";
 import { callAI } from "../_shared/ai-client.ts";
 import { pipelineLog, createJob, completeJob, failJob } from "../_shared/pipeline-helpers.ts";
 import { getNodeByPath, getNodeDependencies, getNodeDependents, generateBrainContext, recordError, upsertPreventionRule } from "../_shared/brain-helpers.ts";
@@ -26,6 +27,10 @@ interface FixTask {
 Deno.serve(async (req) => {
   const cors = handleCors(req);
   if (cors) return cors;
+
+  let ctx: PipelineContext | undefined;
+  let jobId: string | null = null;
+  const startTime = Date.now();
 
   try {
     const auth = requireWebhookOrServiceRole(req);
@@ -55,15 +60,15 @@ Deno.serve(async (req) => {
       return notFoundOrForbiddenResponse("Initiative", req);
     }
 
-    const ctx: PipelineContext = {
+    ctx = {
       serviceClient,
-      userId: "system",
+      userId: SYSTEM_USER_ID,
       initiativeId: initiative_id,
       organizationId: organization_id,
     };
 
     const apiKey = Deno.env.get("LOVABLE_API_KEY") || "";
-    const jobId = await createJob(ctx, "fix_orchestrator", { ci_run_id });
+    jobId = await createJob(ctx, "fix_orchestrator", { ci_run_id });
     await pipelineLog(ctx, "fix_swarm_start", `Fix Swarm iniciado para CI run ${ci_run_id || "manual"}`);
 
     // ── 1. Load initiative and CI errors ──
@@ -137,7 +142,9 @@ Deno.serve(async (req) => {
         );
         if (fileResp.ok) {
           const fileData = await fileResp.json();
-          originalCode = atob(fileData.content.replace(/\n/g, ""));
+          originalCode = fileData.content ? base64ToUtf8(fileData.content) : "";
+        } else {
+          await fileResp.text();
         }
       } catch (e) { console.error(`Failed to fetch ${filePath}:`, e); }
 
@@ -190,9 +197,20 @@ Return ONLY JSON:
     totalTokens += analysisResult.tokens;
     totalCost += analysisResult.costUsd;
 
-    let fixPlan: any;
-    try { fixPlan = JSON.parse(analysisResult.content); }
-    catch { fixPlan = { fix_plan: fixTasks.map((t, i) => ({ file_path: t.file_path, root_cause: "Parse error", fix_strategy: "Direct fix", priority: i + 1, requires_dependency_changes: false })), summary: "Auto-generated plan", estimated_files_to_fix: fixTasks.length }; }
+    const parsedPlan = safeParseAIJson<any>(analysisResult.content);
+    const fixPlan: any = parsedPlan.ok
+      ? parsedPlan.data
+      : {
+          fix_plan: fixTasks.map((t, i) => ({
+            file_path: t.file_path,
+            root_cause: "Parse error",
+            fix_strategy: "Direct fix",
+            priority: i + 1,
+            requires_dependency_changes: false,
+          })),
+          summary: "Auto-generated plan",
+          estimated_files_to_fix: fixTasks.length,
+        };
 
     await pipelineLog(ctx, "fix_swarm_plan",
       `Fix plan: ${fixPlan.fix_plan?.length || 0} arquivos. ${fixPlan.summary || ""}`);
@@ -251,9 +269,11 @@ ${brainContext.slice(0, 2000)}`,
           totalTokens += fixResult.tokens;
           totalCost += fixResult.costUsd;
 
-          let parsed: any;
-          try { parsed = JSON.parse(fixResult.content); }
-          catch { throw new Error(`Failed to parse fix for ${task.file_path}`); }
+          const parsedFix = safeParseAIJson<any>(fixResult.content);
+          if (!parsedFix.ok) {
+            throw new Error(`Failed to parse fix for ${task.file_path}: ${parsedFix.error}`);
+          }
+          const parsed = parsedFix.data;
 
           if (!parsed.corrected_code) throw new Error(`No corrected code for ${task.file_path}`);
 
@@ -276,7 +296,10 @@ ${brainContext.slice(0, 2000)}`,
     }
 
     if (fixedFiles.length === 0) {
-      if (jobId) await failJob(ctx, jobId, "No files could be fixed");
+      if (jobId) {
+        await failJob(ctx, jobId, "No files could be fixed");
+        jobId = null;
+      }
       return jsonResponse({ success: false, message: "Fix Swarm could not fix any files", failed: failedFixes }, 200, req);
     }
 
@@ -317,31 +340,38 @@ Return ONLY JSON:
 
     let learnedRules = 0;
     try {
-      const parsed = JSON.parse(learnResult.content);
-      for (const rule of (parsed.rules || [])) {
-        await upsertPreventionRule(ctx, rule.error_pattern, rule.prevention_rule, rule.scope || "initiative");
-        learnedRules++;
+      const parsedLearn = safeParseAIJson<any>(learnResult.content);
+      if (!parsedLearn.ok) {
+        console.warn("Failed to parse learning response:", parsedLearn.error);
+      } else {
+        for (const rule of (parsedLearn.data?.rules || [])) {
+          await upsertPreventionRule(ctx, rule.error_pattern, rule.prevention_rule, rule.scope || "initiative");
+          learnedRules++;
+        }
+        await pipelineLog(ctx, "self_healing_rules_created",
+          `Self-Healing: ${learnedRules} prevention rules learned from ${fixedFiles.length} fixes`);
       }
-      await pipelineLog(ctx, "self_healing_rules_created",
-        `Self-Healing: ${learnedRules} prevention rules learned from ${fixedFiles.length} fixes`);
     } catch (e) {
       console.error("Learning failed:", e);
     }
 
     // ── 8. Create PR with fixes (Atomic via Tree API) ──
-    const fixBranch = `auto-fix/${ci_run_id || Date.now()}`;
+    let fixBranch = `auto-fix/${ci_run_id || Date.now()}`;
 
     // Get base branch SHA
     const refResp = await fetch(
       `${GITHUB_API}/repos/${resolvedOwner}/${resolvedRepo}/git/ref/heads/${resolvedBranch}`,
       { headers: ghHeaders }
     );
-    if (!refResp.ok) throw new Error(`Base branch '${resolvedBranch}' not found`);
+    if (!refResp.ok) {
+      const errText = await refResp.text();
+      throw new Error(`Base branch '${resolvedBranch}' not found: ${errText}`);
+    }
     const refData = await refResp.json();
     const baseSha = refData.object.sha;
 
-    // Create fix branch
-    await fetch(
+    // Create fix branch (retry with unique suffix if 422 already exists)
+    const createBranchResp = await fetch(
       `${GITHUB_API}/repos/${resolvedOwner}/${resolvedRepo}/git/refs`,
       {
         method: "POST",
@@ -349,13 +379,38 @@ Return ONLY JSON:
         body: JSON.stringify({ ref: `refs/heads/${fixBranch}`, sha: baseSha }),
       }
     );
+    if (createBranchResp.status === 422) {
+      await createBranchResp.text();
+      fixBranch = `auto-fix/${ci_run_id || "run"}-${Date.now()}`;
+      const retryBranchResp = await fetch(
+        `${GITHUB_API}/repos/${resolvedOwner}/${resolvedRepo}/git/refs`,
+        {
+          method: "POST",
+          headers: ghHeaders,
+          body: JSON.stringify({ ref: `refs/heads/${fixBranch}`, sha: baseSha }),
+        }
+      );
+      if (!retryBranchResp.ok) {
+        const errText = await retryBranchResp.text();
+        throw new Error(`Failed to create fix branch '${fixBranch}' (HTTP ${retryBranchResp.status}): ${errText}`);
+      }
+      await retryBranchResp.text();
+    } else if (!createBranchResp.ok) {
+      const errText = await createBranchResp.text();
+      throw new Error(`Failed to create fix branch '${fixBranch}' (HTTP ${createBranchResp.status}): ${errText}`);
+    } else {
+      await createBranchResp.text();
+    }
 
     // Get base commit tree
     const baseCommitResp = await fetch(
       `${GITHUB_API}/repos/${resolvedOwner}/${resolvedRepo}/git/commits/${baseSha}`,
       { headers: ghHeaders }
     );
-    if (!baseCommitResp.ok) throw new Error("Failed to get base commit");
+    if (!baseCommitResp.ok) {
+      const errText = await baseCommitResp.text();
+      throw new Error(`Failed to get base commit: ${errText}`);
+    }
     const baseCommit = await baseCommitResp.json();
     const baseTreeSha = baseCommit.tree.sha;
 
@@ -373,7 +428,10 @@ Return ONLY JSON:
             body: JSON.stringify({ content: file.content, encoding: "utf-8" }),
           }
         );
-        if (!blobResp.ok) throw new Error(`Blob failed for ${file.path}`);
+        if (!blobResp.ok) {
+          const errText = await blobResp.text();
+          throw new Error(`Blob failed for ${file.path}: ${errText}`);
+        }
         const blobData = await blobResp.json();
         return { path: file.path, sha: blobData.sha };
       })
@@ -400,7 +458,10 @@ Return ONLY JSON:
           body: JSON.stringify({ base_tree: baseTreeSha, tree: treeItems }),
         }
       );
-      if (!treeResp.ok) throw new Error("Tree creation failed");
+      if (!treeResp.ok) {
+        const errText = await treeResp.text();
+        throw new Error(`Tree creation failed: ${errText}`);
+      }
       const newTree = await treeResp.json();
 
       // Atomic commit
@@ -415,18 +476,26 @@ Return ONLY JSON:
           body: JSON.stringify({ message: commitMsg, tree: newTree.sha, parents: [baseSha] }),
         }
       );
-      if (!commitResp.ok) throw new Error("Commit creation failed");
+      if (!commitResp.ok) {
+        const errText = await commitResp.text();
+        throw new Error(`Commit creation failed: ${errText}`);
+      }
       const newCommit = await commitResp.json();
 
       // Update fix branch ref
-      await fetch(
+      const updateRefResp = await fetch(
         `${GITHUB_API}/repos/${resolvedOwner}/${resolvedRepo}/git/refs/heads/${fixBranch}`,
         {
           method: "PATCH",
           headers: ghHeaders,
-          body: JSON.stringify({ sha: newCommit.sha, force: true }),
+          body: JSON.stringify({ sha: newCommit.sha, force: false }),
         }
       );
+      if (!updateRefResp.ok) {
+        const errText = await updateRefResp.text();
+        throw new Error(`Failed to update fix branch '${fixBranch}' (HTTP ${updateRefResp.status}): ${errText}`);
+      }
+      await updateRefResp.text();
 
       // Create Pull Request
       const prBody = `## 🤖 AxionOS Auto-Fix\n\n**CI Run:** ${ci_run_id || "N/A"}\n**Errors Fixed:** ${ciErrors.length}\n**Files Modified:** ${committedFiles.length}\n**Commit:** ${newCommit.sha.slice(0, 7)} (atomic)\n\n### Changes\n${fixedFiles.map(f => `- \`${f.path}\`: ${f.commit_msg}`).join("\n")}\n\n${failedFixes.length > 0 ? `### ⚠️ Could not fix\n${failedFixes.map(f => `- \`${f}\``).join("\n")}` : ""}\n\n---\n*Generated by AxionOS Fix Swarm*`;
@@ -466,13 +535,18 @@ Return ONLY JSON:
       },
     }).eq("id", initiative_id);
 
-    if (jobId) await completeJob(ctx, jobId, {
-      files_fixed: committedFiles.length,
-      files_failed: failedFixes.length,
-      pr_url: prUrl,
-      branch: fixBranch,
-      total_errors: ciErrors.length,
-    }, { model: "routed", costUsd: totalCost, durationMs: 0 });
+    const durationMs = Date.now() - startTime;
+    const completedJobId = jobId;
+    if (jobId) {
+      await completeJob(ctx, jobId, {
+        files_fixed: committedFiles.length,
+        files_failed: failedFixes.length,
+        pr_url: prUrl,
+        branch: fixBranch,
+        total_errors: ciErrors.length,
+      }, { model: "routed", costUsd: totalCost, durationMs });
+      jobId = null;
+    }
 
     return jsonResponse({
       success: true,
@@ -483,11 +557,19 @@ Return ONLY JSON:
       branch: fixBranch,
       total_errors: ciErrors.length,
       total_tokens: totalTokens,
-      job_id: jobId,
+      job_id: completedJobId,
     }, 200, req);
 
   } catch (e) {
     console.error("Fix orchestrator error:", e);
-    return errorResponse(e instanceof Error ? e.message : "Unknown error", 500, req);
+    const errMsg = e instanceof Error ? e.message : "Unknown error";
+    if (ctx && jobId) {
+      try {
+        await failJob(ctx, jobId, errMsg);
+      } catch (failErr) {
+        console.error("Failed to mark fix_orchestrator job as failed:", failErr);
+      }
+    }
+    return errorResponse(errMsg, 500, req);
   }
 });

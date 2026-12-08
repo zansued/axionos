@@ -6,6 +6,7 @@
 import { bootstrapPipeline } from "../_shared/pipeline-bootstrap.ts";
 import { jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { callAI } from "../_shared/ai-client.ts";
+import { escapeHtmlText, safeParseAIJson } from "../_shared/text-encoding.ts";
 import { pipelineLog, updateInitiative, createJob, completeJob, failJob } from "../_shared/pipeline-helpers.ts";
 import { generateBrainContext, upsertNode, recordDecision } from "../_shared/brain-helpers.ts";
 
@@ -100,7 +101,7 @@ function getReactViteScaffold(projectName: string): ScaffoldFile[] {
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>${projectName}</title>
+    <title>${escapeHtmlText(projectName)}</title>
   </head>
   <body>
     <div id="root"></div>
@@ -137,9 +138,15 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
       required: true,
       content: `import { defineConfig } from "vite"
 import react from "@vitejs/plugin-react-swc"
+import path from "path"
 
 export default defineConfig({
   plugins: [react()],
+  resolve: {
+    alias: {
+      "@": path.resolve(__dirname, "./src"),
+    },
+  },
 })`,
     },
     {
@@ -161,6 +168,10 @@ export default defineConfig({
           strict: false,
           noUnusedLocals: false,
           noUnusedParameters: false,
+          baseUrl: ".",
+          paths: {
+            "@/*": ["./src/*"],
+          },
         },
         include: ["src"],
       }, null, 2),
@@ -407,6 +418,7 @@ function repairScaffold(scaffold: ScaffoldFile[], issues: string[], projectName:
 // ═══════════════════════════════════════════════
 
 Deno.serve(async (req) => {
+  const startTime = Date.now();
   const result = await bootstrapPipeline(req, "pipeline-foundation-scaffold");
   if (result instanceof Response) return result;
   const { initiative, ctx, serviceClient, apiKey } = result;
@@ -427,89 +439,141 @@ Deno.serve(async (req) => {
     await pipelineLog(ctx, "scaffold_stack_detected", `Stack detected: ${stack}`);
 
     // ── Step 1: Generate scaffold files ──
+    let effectiveStack = stack;
+    let totalCostUsd = 0;
     let scaffold: ScaffoldFile[];
     if (stack === "react-vite") {
       scaffold = getReactViteScaffold(projectName);
     } else {
-      // For other stacks, use AI to generate scaffold
+      // For other stacks, use AI to generate scaffold (jsonMode requires a root JSON object)
       const brainContext = await generateBrainContext(ctx);
       const aiPrompt = `Generate the minimal buildable scaffold for a ${stack} project named "${projectName}".
-Return a JSON array of objects with { path, content, required } for each file.
+Return a JSON object with shape { "files": [{ "path": string, "content": string, "required": boolean }] }.
 Only include the absolute minimum files needed for the project to build successfully (npm install && npm run build).
 ${brainContext ? `\nProject context:\n${brainContext}` : ""}`;
 
       const aiResult = await callAI(
         apiKey,
-        "You are a build engineer. Generate only the minimal scaffold files needed for a successful build. Return valid JSON array.",
+        'You are a build engineer. Generate only the minimal scaffold files needed for a successful build. Return ONLY a valid JSON object: { "files": [{ "path": "...", "content": "...", "required": true }] }.',
         aiPrompt,
         true,
       );
+      totalCostUsd += aiResult.costUsd || 0;
 
-      try {
-        const jsonMatch = aiResult.content.match(/\[[\s\S]*\]/);
-        scaffold = jsonMatch ? JSON.parse(jsonMatch[0]) : getReactViteScaffold(projectName);
-      } catch {
+      const parsedScaffold = safeParseAIJson<ScaffoldFile[] | { files?: ScaffoldFile[] }>(aiResult.content);
+      const candidateFiles = parsedScaffold.ok
+        ? (Array.isArray(parsedScaffold.data)
+            ? parsedScaffold.data
+            : Array.isArray(parsedScaffold.data?.files)
+              ? parsedScaffold.data.files
+              : null)
+        : null;
+
+      const validFiles = candidateFiles
+        ? candidateFiles
+            .filter((f: any) => f && typeof f.path === "string" && f.path.trim().length > 0 && typeof f.content === "string")
+            .map((f: any) => ({ path: f.path.trim(), content: f.content, required: f.required !== false }))
+        : [];
+
+      if (validFiles.length > 0) {
+        scaffold = validFiles;
+      } else {
+        await pipelineLog(ctx, "scaffold_ai_fallback",
+          `AI scaffold for ${stack} was empty or invalid (${parsedScaffold.ok ? "no valid files" : parsedScaffold.error}) — falling back to react-vite default`);
         scaffold = getReactViteScaffold(projectName);
+        effectiveStack = "react-vite";
       }
     }
 
     await pipelineLog(ctx, "scaffold_files_generated", `Generated ${scaffold.length} scaffold files`, {
       files: scaffold.map(f => f.path),
+      stack: effectiveStack,
     });
 
     // ── Step 2: Validate scaffold + entrypoints ──
-    const { data: existingBrainNodes } = await serviceClient
-      .from("project_brain_nodes")
-      .select("file_path")
-      .eq("initiative_id", ctx.initiativeId)
-      .in("file_path", [...REQUIRED_REACT_VITE_FILES]);
-
-    const projectBrainPaths = new Set(
-      (existingBrainNodes || [])
-        .map((node: any) => node.file_path)
-        .filter((path: string | null): path is string => Boolean(path)),
-    );
-
-    let validation = validateScaffold(scaffold);
-    const initialEntrypointValidation = validateEntrypoints(scaffold, projectBrainPaths);
-    if (!initialEntrypointValidation.passed) {
-      validation = {
-        passed: false,
-        issues: [...validation.issues, ...initialEntrypointValidation.issues],
-      };
-    }
-
+    let validation: { passed: boolean; issues: string[] };
     let repairs: string[] = [];
 
-    if (!validation.passed) {
-      await pipelineLog(ctx, "scaffold_validation_issues", `Pre-build simulation found ${validation.issues.length} issues`, {
-        issues: validation.issues,
-      });
+    if (effectiveStack === "react-vite") {
+      const { data: existingBrainNodes } = await serviceClient
+        .from("project_brain_nodes")
+        .select("file_path")
+        .eq("initiative_id", ctx.initiativeId)
+        .in("file_path", [...REQUIRED_REACT_VITE_FILES]);
 
-      // Auto-repair
-      const repairResult = repairScaffold(scaffold, validation.issues, projectName);
-      scaffold = repairResult.repaired;
-      repairs = repairResult.repairs;
+      const projectBrainPaths = new Set(
+        (existingBrainNodes || [])
+          .map((node: any) => node.file_path)
+          .filter((path: string | null): path is string => Boolean(path)),
+      );
 
-      // Re-validate after repair (includes validateEntrypoints)
-      const postRepairValidation = validateScaffold(scaffold);
-      const postRepairEntrypointValidation = validateEntrypoints(scaffold, projectBrainPaths);
-      validation = {
-        passed: postRepairValidation.passed && postRepairEntrypointValidation.passed,
-        issues: [...postRepairValidation.issues, ...postRepairEntrypointValidation.issues],
-      };
+      validation = validateScaffold(scaffold);
+      const initialEntrypointValidation = validateEntrypoints(scaffold, projectBrainPaths);
+      if (!initialEntrypointValidation.passed) {
+        validation = {
+          passed: false,
+          issues: [...validation.issues, ...initialEntrypointValidation.issues],
+        };
+      }
 
-      if (repairs.length > 0) {
-        await pipelineLog(ctx, "scaffold_auto_repair", `Auto-repaired ${repairs.length} issues`, { repairs });
+      if (!validation.passed) {
+        await pipelineLog(ctx, "scaffold_validation_issues", `Pre-build simulation found ${validation.issues.length} issues`, {
+          issues: validation.issues,
+        });
+
+        // Auto-repair (React+Vite rules only)
+        const repairResult = repairScaffold(scaffold, validation.issues, projectName);
+        scaffold = repairResult.repaired;
+        repairs = repairResult.repairs;
+
+        // Re-validate after repair (includes validateEntrypoints)
+        const postRepairValidation = validateScaffold(scaffold);
+        const postRepairEntrypointValidation = validateEntrypoints(scaffold, projectBrainPaths);
+        validation = {
+          passed: postRepairValidation.passed && postRepairEntrypointValidation.passed,
+          issues: [...postRepairValidation.issues, ...postRepairEntrypointValidation.issues],
+        };
+
+        if (repairs.length > 0) {
+          await pipelineLog(ctx, "scaffold_auto_repair", `Auto-repaired ${repairs.length} issues`, { repairs });
+        }
+      }
+    } else {
+      // Generic validation for non-React+Vite stacks (e.g. nextjs, node-api)
+      const genericIssues: string[] = [];
+      for (const file of scaffold) {
+        if (!file.content || file.content.trim().length === 0) {
+          genericIssues.push(`File ${file.path} has empty content`);
+        }
+      }
+      const pkg = scaffold.find((f) => f.path === "package.json");
+      if (!pkg) {
+        genericIssues.push("package.json not found in scaffold");
+      } else {
+        try {
+          const parsedPkg = JSON.parse(pkg.content);
+          if (!parsedPkg.scripts?.build && effectiveStack === "nextjs") {
+            genericIssues.push("package.json missing 'build' script");
+          }
+        } catch {
+          genericIssues.push("package.json has invalid JSON");
+        }
+      }
+      validation = { passed: genericIssues.length === 0, issues: genericIssues };
+      if (!validation.passed) {
+        await pipelineLog(ctx, "scaffold_validation_issues", `Generic ${effectiveStack} scaffold validation found ${genericIssues.length} issues`, {
+          issues: genericIssues,
+        });
       }
     }
 
     // ── Step 3: AI pre-build simulation ──
+    const buildCmd = effectiveStack === "react-vite" ? "npm install && vite build" : "npm install && npm run build";
     const fileList = scaffold.map(f => `${f.path}:\n\`\`\`\n${f.content.slice(0, 500)}\n\`\`\``).join("\n\n");
     const simResult = await callAI(
       apiKey,
       "You are a build verification expert. Analyze scaffolds for build readiness. Return only valid JSON.",
-      `Analyze this project scaffold for build readiness. Would "npm install && vite build" succeed?
+      `Analyze this ${effectiveStack} project scaffold for build readiness. Would "${buildCmd}" succeed?
 
 Files:
 ${fileList}
@@ -523,20 +587,33 @@ Check:
 Return JSON: { "would_build": boolean, "issues": string[], "confidence": number }`,
       true,
     );
+    totalCostUsd += simResult.costUsd || 0;
 
-    let buildSimulation = { would_build: true, issues: [] as string[], confidence: 0.8 };
-    try {
-      const jsonMatch = simResult.content.match(/\{[\s\S]*\}/);
-      if (jsonMatch) buildSimulation = JSON.parse(jsonMatch[0]);
-    } catch { /* use default */ }
+    let buildSimulation = { would_build: false, issues: [] as string[], confidence: 0 };
+    const parsedSim = safeParseAIJson<{ would_build?: boolean; issues?: string[]; confidence?: number }>(simResult.content);
+    if (parsedSim.ok && parsedSim.data && typeof parsedSim.data === "object") {
+      buildSimulation = {
+        would_build: Boolean(parsedSim.data.would_build),
+        issues: Array.isArray(parsedSim.data.issues) ? parsedSim.data.issues : [],
+        confidence: typeof parsedSim.data.confidence === "number" ? parsedSim.data.confidence : 0.8,
+      };
+    } else {
+      buildSimulation = {
+        would_build: false,
+        issues: [`Build simulation AI response parse failed: ${parsedSim.ok ? "non-object" : parsedSim.error}`],
+        confidence: 0,
+      };
+    }
 
-    // If AI predicts build failure, attempt one more repair round
+    // If AI predicts build failure, attempt React+Vite auto-repair only for react-vite stacks
     if (!buildSimulation.would_build && buildSimulation.issues.length > 0) {
       await pipelineLog(ctx, "scaffold_build_prediction_failed", `AI predicts build failure: ${buildSimulation.issues.join(", ")}`);
 
-      const fixResult = repairScaffold(scaffold, buildSimulation.issues, projectName);
-      scaffold = fixResult.repaired;
-      repairs = [...repairs, ...fixResult.repairs];
+      if (effectiveStack === "react-vite") {
+        const fixResult = repairScaffold(scaffold, buildSimulation.issues, projectName);
+        scaffold = fixResult.repaired;
+        repairs = [...repairs, ...fixResult.repairs];
+      }
     }
 
     // ── Step 4: Store scaffold in discovery_payload & Project Brain ──
@@ -544,7 +621,7 @@ Return JSON: { "would_build": boolean, "issues": string[], "confidence": number 
     const updatedDp = {
       ...dp,
       foundation_scaffold: {
-        stack,
+        stack: effectiveStack,
         files: scaffoldData,
         validation: {
           passed: validation.passed,
@@ -575,7 +652,7 @@ Return JSON: { "would_build": boolean, "issues": string[], "confidence": number 
     // Record scaffold decision
     await recordDecision(
       ctx,
-      `Foundation scaffold generated for ${stack} stack with ${scaffold.length} files`,
+      `Foundation scaffold generated for ${effectiveStack} stack with ${scaffold.length} files`,
       "Ensure minimal buildable structure before feature code generation",
       `Scaffold validation: ${validation.passed ? "passed" : "issues found"}. Build confidence: ${(buildSimulation.confidence * 100).toFixed(0)}%`,
       "architecture",
@@ -586,7 +663,7 @@ Return JSON: { "would_build": boolean, "issues": string[], "confidence": number 
       discovery_payload: updatedDp,
     });
 
-    const summary = `Foundation Scaffold: ${scaffold.length} files, ${stack} stack. ` +
+    const summary = `Foundation Scaffold: ${scaffold.length} files, ${effectiveStack} stack. ` +
       `Validation: ${validation.passed ? "passed" : `${validation.issues.length} issues`}. ` +
       `Repairs: ${repairs.length}. Build confidence: ${(buildSimulation.confidence * 100).toFixed(0)}%`;
 
@@ -594,27 +671,27 @@ Return JSON: { "would_build": boolean, "issues": string[], "confidence": number 
 
     if (jobId) await completeJob(ctx, jobId, {
       files: scaffold.map(f => f.path),
-      stack,
+      stack: effectiveStack,
       validation_passed: validation.passed,
       repairs,
       build_simulation: buildSimulation,
-    }, { costUsd: simResult.costUsd || 0, durationMs: simResult.durationMs || 0 });
+    }, { costUsd: totalCostUsd, durationMs: Date.now() - startTime });
 
     return jsonResponse({
       success: true,
       files_generated: scaffold.length,
-      stack,
+      stack: effectiveStack,
       validation_passed: validation.passed,
       issues: validation.issues,
       repairs,
       build_confidence: buildSimulation.confidence,
       build_would_pass: buildSimulation.would_build,
-    });
+    }, 200, req);
 
   } catch (e) {
     if (jobId) await failJob(ctx, jobId, e instanceof Error ? e.message : "Unknown error");
     await updateInitiative(ctx, { stage_status: "bootstrapped" });
     await pipelineLog(ctx, "foundation_scaffold_error", `❌ Foundation Scaffold failed: ${e}`);
-    return errorResponse(e instanceof Error ? e.message : "Unknown error", 500);
+    return errorResponse(e instanceof Error ? e.message : "Unknown error", 500, req);
   }
 });

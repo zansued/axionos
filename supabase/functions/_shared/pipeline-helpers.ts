@@ -34,15 +34,18 @@ export async function updateInitiative(
   ctx: PipelineContext,
   fields: Record<string, unknown>
 ): Promise<void> {
-  await ctx.serviceClient
+  const { error } = await ctx.serviceClient
     .from("initiatives")
     .update(fields)
     .eq("id", ctx.initiativeId);
+  if (error) {
+    console.error(`[pipeline-helpers] updateInitiative failed (${ctx.initiativeId}):`, error.message, { fields: Object.keys(fields) });
+  }
 }
 
 /**
  * Sprint 204: Validated stage transition.
- * Checks the state machine before updating stage_status.
+ * Checks the state machine before updating stage_status with optimistic locking.
  * Returns { success, reason? }.
  */
 export async function transitionStage(
@@ -51,13 +54,18 @@ export async function transitionStage(
   extraFields: Record<string, unknown> = {}
 ): Promise<{ success: boolean; reason?: string }> {
   // Fetch current status
-  const { data: init } = await ctx.serviceClient
+  const { data: init, error: fetchError } = await ctx.serviceClient
     .from("initiatives")
     .select("stage_status, repo_url")
     .eq("id", ctx.initiativeId)
     .single();
 
-  if (!init) return { success: false, reason: "Initiative not found" };
+  if (fetchError || !init) {
+    if (fetchError) {
+      console.error(`[pipeline-helpers] transitionStage fetch failed (${ctx.initiativeId}):`, fetchError.message);
+    }
+    return { success: false, reason: "Initiative not found" };
+  }
 
   const result = validateTransition(init.stage_status, toStatus, {
     repoUrl: init.repo_url,
@@ -71,10 +79,23 @@ export async function transitionStage(
     return { success: false, reason: result.reason };
   }
 
-  await ctx.serviceClient
+  const { data: updated, error: updateError } = await ctx.serviceClient
     .from("initiatives")
     .update({ stage_status: toStatus, ...extraFields })
-    .eq("id", ctx.initiativeId);
+    .eq("id", ctx.initiativeId)
+    .eq("stage_status", init.stage_status)
+    .select("id");
+
+  if (updateError) {
+    console.error(`[pipeline-helpers] transitionStage update failed (${ctx.initiativeId}):`, updateError.message);
+    return { success: false, reason: updateError.message };
+  }
+
+  if (!updated || updated.length === 0) {
+    const reason = `Concurrent stage transition conflict: expected "${init.stage_status}" while transitioning to "${toStatus}"`;
+    console.warn(`[pipeline-helpers] ${reason} (${ctx.initiativeId})`);
+    return { success: false, reason };
+  }
 
   return { success: true };
 }
@@ -85,7 +106,7 @@ export async function createJob(
   stage: string,
   inputs: Record<string, unknown>
 ): Promise<string | null> {
-  const { data } = await ctx.serviceClient
+  const { data, error } = await ctx.serviceClient
     .from("initiative_jobs")
     .insert({
       initiative_id: ctx.initiativeId,
@@ -96,6 +117,10 @@ export async function createJob(
     })
     .select("id")
     .single();
+  if (error) {
+    console.error(`[pipeline-helpers] createJob failed (stage=${stage}, init=${ctx.initiativeId}):`, error.message);
+    return null;
+  }
   return data?.id || null;
 }
 
@@ -106,7 +131,7 @@ export async function completeJob(
   outputs: Record<string, unknown>,
   result: { model?: string; costUsd?: number; durationMs?: number } = {}
 ): Promise<void> {
-  await ctx.serviceClient
+  const { error } = await ctx.serviceClient
     .from("initiative_jobs")
     .update({
       status: "success",
@@ -117,22 +142,28 @@ export async function completeJob(
       completed_at: new Date().toISOString(),
     })
     .eq("id", jobId);
+  if (error) {
+    console.error(`[pipeline-helpers] completeJob failed (job=${jobId}):`, error.message);
+  }
 }
 
 /** Mark a job as failed */
 export async function failJob(
   ctx: PipelineContext,
   jobId: string,
-  error: string
+  errorMessage: string
 ): Promise<void> {
-  await ctx.serviceClient
+  const { error } = await ctx.serviceClient
     .from("initiative_jobs")
     .update({
       status: "failed",
-      error,
+      error: errorMessage,
       completed_at: new Date().toISOString(),
     })
     .eq("id", jobId);
+  if (error) {
+    console.error(`[pipeline-helpers] failJob failed (job=${jobId}):`, error.message);
+  }
 }
 
 /** Record an agent message for traceability */

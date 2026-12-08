@@ -42,15 +42,12 @@ export function PipelineHealthDashboard() {
   const { data: summary, isLoading } = useQuery({
     queryKey: ["pipeline-health-summary", currentOrg?.id, hours],
     queryFn: async () => {
-      const { data, error } = await supabase.functions.invoke("pipeline-health-metrics", {
-        body: null,
-        method: "GET",
-      });
-      // Fallback: use fetch directly since .invoke doesn't support query params well
+      const token = (await supabase.auth.getSession()).data.session?.access_token;
+      if (!token) throw new Error("Not authenticated");
       const url = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/pipeline-health-metrics?organization_id=${currentOrg?.id}&view=summary&hours=${hours}`;
       const res = await fetch(url, {
         headers: {
-          "Authorization": `Bearer ${(await supabase.auth.getSession()).data.session?.access_token}`,
+          "Authorization": `Bearer ${token}`,
           "apikey": import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY,
         },
       });
@@ -65,10 +62,12 @@ export function PipelineHealthDashboard() {
   const { data: failuresData } = useQuery({
     queryKey: ["pipeline-health-failures", currentOrg?.id, hours],
     queryFn: async () => {
+      const token = (await supabase.auth.getSession()).data.session?.access_token;
+      if (!token) throw new Error("Not authenticated");
       const url = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/pipeline-health-metrics?organization_id=${currentOrg?.id}&view=failures&hours=${hours}`;
       const res = await fetch(url, {
         headers: {
-          "Authorization": `Bearer ${(await supabase.auth.getSession()).data.session?.access_token}`,
+          "Authorization": `Bearer ${token}`,
           "apikey": import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY,
         },
       });

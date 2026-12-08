@@ -52,7 +52,7 @@ Deno.serve(async (req) => {
   }
 
   const { data: initiatives, error: initErr } = await query;
-  if (initErr) return errorResponse(initErr.message, 500);
+  if (initErr) return errorResponse(initErr.message, 500, req);
 
   const divergences: any[] = [];
   const fixes: any[] = [];
@@ -127,7 +127,7 @@ Deno.serve(async (req) => {
       action: "pipeline_reconciliation",
       category: "pipeline",
       entity_type: "initiatives",
-      entity_id: initiativeId || "org_wide",
+      entity_id: initiativeId || null,
       message: `Reconciler ran in "${mode}" mode. Found ${divergences.length} divergence(s), applied ${fixes.length} fix(es).`,
       severity: divergences.length > 0 ? "warning" : "info",
       organization_id: orgId,
@@ -140,5 +140,5 @@ Deno.serve(async (req) => {
     total_checked: initiatives?.length || 0,
     divergences,
     fixes_applied: fixes,
-  });
+  }, 200, req);
 });

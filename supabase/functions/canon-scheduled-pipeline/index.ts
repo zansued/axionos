@@ -1,5 +1,8 @@
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { requireCronOrServiceRole } from "../_shared/auth.ts";
+import { assertSafeExternalUrl } from "../_shared/url-safety.ts";
+import { callAI } from "../_shared/ai-client.ts";
+import { safeParseAIJson } from "../_shared/text-encoding.ts";
 
 /**
  * Canon Scheduled Pipeline — Cron-safe edge function
@@ -23,9 +26,13 @@ Deno.serve(async (req) => {
 
     const FIRECRAWL_URL = Deno.env.get("FIRECRAWL_SELF_HOSTED_URL") || "https://api.firecrawl.dev";
     const FIRECRAWL_API_KEY = Deno.env.get("FIRECRAWL_SELF_HOSTED_KEY") || Deno.env.get("FIRECRAWL_API_KEY");
-    const LOVABLE_API_KEY = Deno.env.get("LOVABLE_API_KEY");
+    const hasAiKey = Boolean(
+      Deno.env.get("OPENAI_API_KEY") ||
+      Deno.env.get("DEEPSEEK_API_KEY") ||
+      Deno.env.get("LOVABLE_API_KEY")
+    );
 
-    if (!FIRECRAWL_API_KEY || !LOVABLE_API_KEY) {
+    if (!FIRECRAWL_API_KEY || !hasAiKey) {
       console.error("Missing required API keys for scheduled pipeline");
       return errorResponse("Server configuration error", 500, req);
     }
@@ -59,6 +66,17 @@ Deno.serve(async (req) => {
 
         for (const src of sources) {
           try {
+            // SSRF guard: validate source_url before scraping via Firecrawl
+            let safeSourceUrl: string;
+            try {
+              safeSourceUrl = assertSafeExternalUrl(src.source_url).toString();
+            } catch (urlErr) {
+              console.warn(
+                `[cron] Skipping unsafe source URL for "${src.source_name}" (org=${orgId}): ${urlErr instanceof Error ? urlErr.message : "invalid URL"}`
+              );
+              continue;
+            }
+
             // Create sync run record
             const { data: syncRun } = await sb
               .from("canon_source_sync_runs")
@@ -90,7 +108,7 @@ Deno.serve(async (req) => {
                 Authorization: `Bearer ${FIRECRAWL_API_KEY}`,
                 "Content-Type": "application/json",
               },
-              body: JSON.stringify({ url: src.source_url, formats: ["markdown"], timeout: 30000 }),
+              body: JSON.stringify({ url: safeSourceUrl, formats: ["markdown"], timeout: 30000 }),
             });
 
             if (!scrapeResp.ok) {
@@ -113,48 +131,45 @@ Deno.serve(async (req) => {
               continue;
             }
 
-            // AI extraction
+            // AI extraction via canonical AI client (OpenAI / DeepSeek / Lovable Gateway)
             await sb.from("canon_sources").update({ ingestion_lifecycle_state: "ai_processing" }).eq("id", src.id);
 
             const truncated = markdown.substring(0, 8000);
-            const aiResp = await fetch("https://runyuhxgsezsezjypskr.supabase.co/functions/v1/ai-gateway", {
-              method: "POST",
-              headers: {
-                Authorization: `Bearer ${LOVABLE_API_KEY}`,
-                "Content-Type": "application/json",
-              },
-              body: JSON.stringify({
-                model: "google/gemini-2.5-flash",
-                messages: [
-                  {
-                    role: "system",
-                    content: `You are a knowledge extraction engine. Extract reusable technical patterns from the text. Return ONLY a JSON array of objects with: title, summary, category (one of: architecture_pattern, best_practice, design_principle, coding_standard, tool_recommendation, process_guideline, anti_pattern), confidence (0-1), domain_tags (array of strings). Max 8 patterns. Be selective — only extract genuinely reusable knowledge.`,
-                  },
-                  {
-                    role: "user",
-                    content: `Source: ${src.source_name} (${src.source_type})\nDomain: ${src.domain_scope}\n\n${truncated}`,
-                  },
-                ],
-              }),
-            });
-
-            if (!aiResp.ok) {
-              console.error(`[cron] AI extraction failed for ${src.source_name}`);
+            let raw = "";
+            try {
+              const aiResult = await callAI(
+                "",
+                `You are a knowledge extraction engine. Extract reusable technical patterns from the text. Return ONLY a JSON array of objects with: title, summary, category (one of: architecture_pattern, best_practice, design_principle, coding_standard, tool_recommendation, process_guideline, anti_pattern), confidence (0-1), domain_tags (array of strings). Max 8 patterns. Be selective — only extract genuinely reusable knowledge.`,
+                `Source: ${src.source_name} (${src.source_type})\nDomain: ${src.domain_scope}\n\n${truncated}`,
+                false,
+                2,
+                false,
+                "canon-scheduled-pipeline",
+                orgId,
+                undefined,
+                true,
+              );
+              raw = aiResult.content || "";
+            } catch (aiErr: any) {
+              console.error(`[cron] AI extraction failed for ${src.source_name}:`, aiErr?.message || aiErr);
               if (syncRun?.id) {
                 await completeSyncRun(sb, syncRun.id, src.id, 0, 0, 0, "AI extraction failed", "failed");
               }
               continue;
             }
 
-            const aiData = await aiResp.json();
-            const raw = aiData?.choices?.[0]?.message?.content || "";
             let patterns: any[] = [];
-            try {
-              const cleaned = raw.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
-              patterns = JSON.parse(cleaned);
-              if (!Array.isArray(patterns)) patterns = [];
-            } catch {
-              patterns = [];
+            const parsed = safeParseAIJson<unknown>(raw);
+            if (parsed.ok) {
+              if (Array.isArray(parsed.data)) {
+                patterns = parsed.data;
+              } else if (
+                parsed.data &&
+                typeof parsed.data === "object" &&
+                Array.isArray((parsed.data as Record<string, unknown>).patterns)
+              ) {
+                patterns = (parsed.data as { patterns: any[] }).patterns;
+              }
             }
 
             // Check for duplicates and insert candidates

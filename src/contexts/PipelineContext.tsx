@@ -1,5 +1,7 @@
 import { createContext, useContext, useState, useCallback, useEffect, useRef, ReactNode } from "react";
 import { supabase } from "@/integrations/supabase/client";
+import { useAuth } from "@/contexts/AuthContext";
+import { useOrg } from "@/contexts/OrgContext";
 import { useToast } from "@/hooks/use-toast";
 import { useQueryClient } from "@tanstack/react-query";
 
@@ -37,10 +39,63 @@ interface PipelineContextValue {
 const PipelineContext = createContext<PipelineContextValue | null>(null);
 
 export function PipelineProvider({ children }: { children: ReactNode }) {
+  const { user } = useAuth();
+  const { currentOrg } = useOrg();
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const [running, setRunning] = useState<Record<string, string>>({});
+  const runningRef = useRef<Record<string, string>>({});
   const [events, setEvents] = useState<PipelineEvent[]>([]);
+  const mountedRef = useRef(true);
+  const timersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const seenRepoAlertsRef = useRef<Map<string, string>>(new Map());
+  const seenDeploySuccessRef = useRef<Set<string>>(new Set());
+
+  const updateRunning = useCallback(
+    (updater: (prev: Record<string, string>) => Record<string, string>) => {
+      setRunning((prev) => {
+        const next = updater(prev);
+        runningRef.current = next;
+        return next;
+      });
+    },
+    []
+  );
+
+  const clearScheduledTimer = useCallback((initiativeId: string) => {
+    const existing = timersRef.current.get(initiativeId);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      timersRef.current.delete(initiativeId);
+    }
+  }, []);
+
+  const clearAllTimers = useCallback(() => {
+    timersRef.current.forEach((timer) => clearTimeout(timer));
+    timersRef.current.clear();
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearAllTimers();
+    };
+  }, [clearAllTimers]);
+
+  // Reset runtime state and cancel pending timers on logout
+  useEffect(() => {
+    if (!user) {
+      clearAllTimers();
+      runningRef.current = {};
+      setRunning({});
+      setEvents([]);
+      handledCIRef.current.clear();
+      retryCountRef.current = {};
+      seenRepoAlertsRef.current.clear();
+      seenDeploySuccessRef.current.clear();
+    }
+  }, [user, clearAllTimers]);
 
   const addEvent = useCallback((initiativeId: string, stage: string, label: string) => {
     setEvents((prev) => [
@@ -55,43 +110,65 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
 
   const unreadCount = events.filter((e) => !e.read).length;
 
-  // Track which initiatives already had their CI completion handled
+  // Track handled CI completions keyed by `${initiativeId}:${runKey}`
   const handledCIRef = useRef<Set<string>>(new Set());
   const retryCountRef = useRef<Record<string, number>>({});
 
-  // ── Realtime: listen for initiative stage_status changes from webhook ──
+  // ── Realtime: subscribe ONLY when authenticated, scoped strictly to currentOrg ──
   useEffect(() => {
+    if (!user || !currentOrg?.id) return;
+
+    const orgId = currentOrg.id;
     const channel = supabase
-      .channel("pipeline-initiative-updates")
+      .channel(`pipeline-initiative-updates-${orgId}`)
       .on(
         "postgres_changes",
-        { event: "UPDATE", schema: "public", table: "initiatives" },
+        {
+          event: "UPDATE",
+          schema: "public",
+          table: "initiatives",
+          filter: `organization_id=eq.${orgId}`,
+        },
         (payload) => {
           const newRow = payload.new as any;
           const oldRow = payload.old as any;
-          const initiativeId = newRow.id;
+          const initiativeId = newRow.id as string;
+          const progress = newRow.execution_progress;
+          const oldProgress = oldRow?.execution_progress;
 
-          // CI webhook updated stage_status to ready_to_publish
+          // Clear previous CI handled keys when initiative re-enters active execution/validation
+          if (["in_progress", "validating", "repairing_build"].includes(newRow.stage_status)) {
+            for (const key of Array.from(handledCIRef.current)) {
+              if (key.startsWith(`${initiativeId}:`)) {
+                handledCIRef.current.delete(key);
+              }
+            }
+          }
+
+          // CI webhook confirmed real runtime validation success
+          const isRealCIPass =
+            progress?.ci_status === "passed" ||
+            progress?.ci_status === "success" ||
+            progress?.ci_passed === true;
+          const ciRunKey = `${initiativeId}:${progress?.ci_run_id || progress?.last_ci_at || newRow.updated_at || "pass"}`;
+
           if (
             newRow.stage_status === "ready_to_publish" &&
-            oldRow?.stage_status !== "ready_to_publish" &&
-            !handledCIRef.current.has(initiativeId)
+            isRealCIPass &&
+            !handledCIRef.current.has(ciRunKey)
           ) {
-            handledCIRef.current.add(initiativeId);
+            handledCIRef.current.add(ciRunKey);
             const label = "✅ CI passou! Runtime Validation concluída — pronto para publicar";
             toast({ title: label });
             addEvent(initiativeId, "runtime_validation", label);
 
-            // Clear running state if still waiting on runtime_validation
-            setRunning((prev) => {
+            updateRunning((prev) => {
+              if (prev[initiativeId] !== "runtime_validation") return prev;
               const next = { ...prev };
-              if (next[initiativeId] === "runtime_validation") {
-                delete next[initiativeId];
-              }
+              delete next[initiativeId];
               return next;
             });
 
-            // Invalidate queries so UI refreshes
             queryClient.invalidateQueries({ queryKey: ["initiatives"] });
             queryClient.invalidateQueries({ queryKey: ["initiative-jobs"] });
           }
@@ -99,19 +176,20 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
           // CI webhook reported failure — trigger fix swarm notification
           if (
             newRow.stage_status === "validating" &&
-            oldRow?.stage_status !== "validating"
+            progress?.ci_status === "failed" &&
+            oldProgress?.ci_status !== "failed"
           ) {
-            const progress = newRow.execution_progress;
-            if (progress?.ci_status === "failed") {
+            const failKey = `${initiativeId}:fail:${progress?.ci_run_id || newRow.updated_at || "1"}`;
+            if (!handledCIRef.current.has(failKey)) {
+              handledCIRef.current.add(failKey);
               const label = `❌ CI falhou — Fix Swarm acionado automaticamente`;
               toast({ variant: "destructive", title: label });
               addEvent(initiativeId, "runtime_validation", label);
 
-              setRunning((prev) => {
+              updateRunning((prev) => {
+                if (prev[initiativeId] !== "runtime_validation") return prev;
                 const next = { ...prev };
-                if (next[initiativeId] === "runtime_validation") {
-                  delete next[initiativeId];
-                }
+                delete next[initiativeId];
                 return next;
               });
 
@@ -119,32 +197,38 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
             }
           }
 
-          // ── Repo lifecycle alerts ──
-          const progress = newRow.execution_progress;
-          const oldProgress = oldRow?.execution_progress;
-          if (progress?.repo_alert && progress.repo_alert !== oldProgress?.repo_alert) {
-            const repoStatus = progress.repo_status;
-            const isDestructive = ["deleted", "branch_deleted", "failed"].includes(repoStatus);
-            const icon = repoStatus === "deleted" ? "🗑️" :
-              repoStatus === "branch_deleted" ? "⚠️" :
-              repoStatus === "archived" ? "📦" :
-              repoStatus === "privatized" ? "🔒" :
-              progress.deploy_status === "failed" ? "❌" :
-              progress.deploy_status === "success" ? "✅" : "ℹ️";
+          // ── Repo lifecycle alerts (deduped in memory since Realtime oldRow omits columns without REPLICA IDENTITY FULL) ──
+          if (progress?.repo_alert) {
+            const lastSeenAlert = seenRepoAlertsRef.current.get(initiativeId);
+            if (progress.repo_alert !== lastSeenAlert && progress.repo_alert !== oldProgress?.repo_alert) {
+              seenRepoAlertsRef.current.set(initiativeId, progress.repo_alert);
+              const repoStatus = progress.repo_status;
+              const isDestructive = ["deleted", "branch_deleted", "failed"].includes(repoStatus);
+              const icon = repoStatus === "deleted" ? "🗑️" :
+                repoStatus === "branch_deleted" ? "⚠️" :
+                repoStatus === "archived" ? "📦" :
+                repoStatus === "privatized" ? "🔒" :
+                progress.deploy_status === "failed" ? "❌" :
+                progress.deploy_status === "success" ? "✅" : "ℹ️";
 
-            const label = `${icon} ${progress.repo_alert}`;
-            toast({ variant: isDestructive ? "destructive" : "default", title: label });
-            addEvent(initiativeId, "repo_lifecycle", label);
-            queryClient.invalidateQueries({ queryKey: ["initiatives"] });
+              const label = `${icon} ${progress.repo_alert}`;
+              toast({ variant: isDestructive ? "destructive" : "default", title: label });
+              addEvent(initiativeId, "repo_lifecycle", label);
+              queryClient.invalidateQueries({ queryKey: ["initiatives"] });
+            }
           }
 
-          // Deploy success notification
-          if (progress?.deploy_status === "success" && oldProgress?.deploy_status !== "success") {
-            const url = progress.deploy_url || "";
-            const label = `✅ Deploy concluído${url ? `: ${url}` : ""}`;
-            toast({ title: label });
-            addEvent(initiativeId, "deploy", label);
-            queryClient.invalidateQueries({ queryKey: ["initiatives"] });
+          // Deploy success notification (deduped in memory)
+          if (progress?.deploy_status === "success") {
+            const deployKey = `${initiativeId}:${progress.deploy_url || newRow.updated_at || "ok"}`;
+            if (!seenDeploySuccessRef.current.has(deployKey) && oldProgress?.deploy_status !== "success") {
+              seenDeploySuccessRef.current.add(deployKey);
+              const url = progress.deploy_url || "";
+              const label = `✅ Deploy concluído${url ? `: ${url}` : ""}`;
+              toast({ title: label });
+              addEvent(initiativeId, "deploy", label);
+              queryClient.invalidateQueries({ queryKey: ["initiatives"] });
+            }
           }
         }
       )
@@ -153,7 +237,7 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [toast, addEvent, queryClient]);
+  }, [user, currentOrg?.id, toast, addEvent, queryClient, updateRunning]);
 
   // Map stage names to dedicated edge function names
   const getStageFunctionName = (stage: string): string => {
@@ -211,22 +295,28 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
     return functionMap[stage] || "run-initiative-pipeline";
   };
 
-  const runStage = useCallback(
+  const runStageInternal = useCallback(
     async (
       initiativeId: string,
       stage: string,
       comment?: string,
-      publishParams?: { github_token?: string; connection_id?: string; owner: string; repo: string; base_branch: string }
+      publishParams?: { github_token?: string; connection_id?: string; owner: string; repo: string; base_branch: string },
+      isAutoChain = false
     ) => {
-      // Guard: prevent concurrent stages on the same initiative
-      if (running[initiativeId] && running[initiativeId] !== stage) {
-        console.warn(
-          `[PipelineContext] Blocked duplicate stage "${stage}" — "${running[initiativeId]}" already running for ${initiativeId}`
-        );
-        toast({
-          title: `⚠️ Estágio "${running[initiativeId]}" ainda em execução. Aguarde antes de iniciar "${stage}".`,
-        });
-        return;
+      if (!mountedRef.current) return;
+
+      // Guard using ref (prevents stale closure AND blocks manual double-click of same stage)
+      const currentlyRunning = runningRef.current[initiativeId];
+      if (currentlyRunning && (!isAutoChain || currentlyRunning !== stage)) {
+        if (!isAutoChain) {
+          console.warn(
+            `[PipelineContext] Blocked duplicate stage "${stage}" — "${currentlyRunning}" already running for ${initiativeId}`
+          );
+          toast({
+            title: `⚠️ Estágio "${currentlyRunning}" ainda em execução. Aguarde antes de iniciar "${stage}".`,
+          });
+          return;
+        }
       }
       // Pre-flight: check stories exist before execution
       if (stage === "execution") {
@@ -240,24 +330,46 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
             title: "⚠️ Nenhuma story encontrada",
             description: "Execute o Planning primeiro para gerar as stories antes da execução.",
           });
+          updateRunning((prev) => {
+            if (prev[initiativeId] !== stage) return prev;
+            const next = { ...prev };
+            delete next[initiativeId];
+            return next;
+          });
           return;
         }
       }
 
-      setRunning((prev) => ({ ...prev, [initiativeId]: stage }));
+      clearScheduledTimer(initiativeId);
+      updateRunning((prev) => ({ ...prev, [initiativeId]: stage }));
+      let willChain = false;
+
+      const scheduleNextStage = (nextStage: string, delayMs: number) => {
+        willChain = true;
+        updateRunning((prev) => ({ ...prev, [initiativeId]: nextStage }));
+        clearScheduledTimer(initiativeId);
+        const timer = setTimeout(() => {
+          timersRef.current.delete(initiativeId);
+          if (!mountedRef.current) return;
+          void runStageInternal(initiativeId, nextStage, undefined, undefined, true);
+        }, delayMs);
+        timersRef.current.set(initiativeId, timer);
+      };
+
       try {
         const session = (await supabase.auth.getSession()).data.session;
         if (!session) throw new Error("Não autenticado");
 
-        // Auto-cleanup stale running jobs (>2min) before starting new pipeline
-        const staleThreshold = new Date(Date.now() - 2 * 60 * 1000).toISOString();
+        // Auto-cleanup stale running jobs (>10min) SCOPED STRICTLY to this initiative
+        const staleThreshold = new Date(Date.now() - 10 * 60 * 1000).toISOString();
         await supabase
           .from("initiative_jobs")
           .update({
             status: "failed" as any,
-            error: "Auto-cleanup: exceeded max runtime (2min)",
+            error: "Auto-cleanup: exceeded max runtime (10min)",
             completed_at: new Date().toISOString(),
           })
+          .eq("initiative_id", initiativeId)
           .eq("status", "running")
           .lt("created_at", staleThreshold);
 
@@ -326,11 +438,16 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
           const maxPolls = 120; // up to ~4 minutes
           for (let i = 0; i < maxPolls; i++) {
             await new Promise((r) => setTimeout(r, 2000));
-            const { data: job } = await supabase
+            if (!mountedRef.current) return;
+            const { data: job, error: pollError } = await supabase
               .from("initiative_jobs")
               .select("status, outputs, error")
               .eq("id", jobId)
-              .single();
+              .maybeSingle();
+            if (pollError) {
+              console.warn("[PipelineContext] Job poll transient error:", pollError.message);
+              continue;
+            }
             if (!job) continue;
             if (job.status === "success") {
               result = { success: true, ...(typeof job.outputs === "object" && job.outputs ? job.outputs : {}) };
@@ -426,9 +543,7 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
         // Auto-continue execution when batch is incomplete (time budget pause)
         if (stage === "execution" && result.success && result.batch_incomplete) {
           toast({ title: `⏳ Execução em lotes: ${result.executed || 0} prontos, ${result.remaining_to_execute || 0} restantes. Continuando automaticamente...` });
-          setTimeout(() => {
-            runStage(initiativeId, "execution");
-          }, 2000);
+          scheduleNextStage("execution", 2000);
           return;
         }
 
@@ -442,42 +557,35 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
             });
             addEvent(initiativeId, stage, "Execução sem artefatos processáveis — validação automática não iniciada");
           } else {
-            retryCountRef.current[initiativeId] = 0; // reset on success
+            retryCountRef.current[`${initiativeId}:execution`] = 0;
             toast({ title: "🔍 Iniciando validação automática dos artefatos..." });
-            setTimeout(() => {
-              runStage(initiativeId, "validation");
-            }, 1500);
-            return; // Don't clear running yet
+            scheduleNextStage("validation", 1500);
+            return;
           }
         }
 
         // Continue validation automatically while there are remaining batched artifacts
         if (stage === "validation" && result.success && result.batch_incomplete) {
           toast({ title: `🔁 Continuando validação automática (${result.remaining_to_validate || 0} restantes)...` });
-          setTimeout(() => {
-            runStage(initiativeId, "validation");
-          }, 1200);
+          scheduleNextStage("validation", 1200);
           return;
         }
 
-        // Auto-trigger deep validation after AI validation completes (pass or fail — always continue chain)
-        // But skip if there were literally no artifacts to validate (execution didn't produce anything)
+        // Auto-trigger deep validation after AI validation completes
         if (stage === "validation" && result.success && !result.batch_incomplete) {
-          const hasArtifacts = (result.artifacts_validated || 0) > 0;
-          if (!hasArtifacts) {
+          const validatedCount = result.artifacts_validated ?? result.total ?? 0;
+          if (validatedCount <= 0) {
             toast({ variant: "destructive", title: "⚠️ Nenhum artefato encontrado para validar. Execute o pipeline de execução primeiro." });
             addEvent(initiativeId, stage, "Fix Loop: nenhum artefato — execução pode não ter gerado código");
-            // Don't continue chain — nothing to validate
           } else {
+            retryCountRef.current[`${initiativeId}:validation`] = 0;
             if (result.overall_pass) {
               toast({ title: "✅ Fix Loop concluído! Iniciando Deep Static Analysis..." });
             } else {
               toast({ title: `⚠️ Fix Loop: ${result.failed || 0} falhas, ${result.fixed || 0} corrigidos. Continuando com Deep Static Analysis...` });
             }
             addEvent(initiativeId, stage, `Fix Loop finalizado: ${result.passed || 0} aprovados, ${result.failed || 0} falhas, ${result.fixed || 0} corrigidos`);
-            setTimeout(() => {
-              runStage(initiativeId, "deep_validation");
-            }, 1500);
+            scheduleNextStage("deep_validation", 1500);
             return;
           }
         }
@@ -485,18 +593,14 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
         // Auto-trigger drift detection after deep validation passes
         if (stage === "deep_validation" && result.success && result.passed) {
           toast({ title: "🏗️ Iniciando Architectural Drift Detection..." });
-          setTimeout(() => {
-            runStage(initiativeId, "drift_detection");
-          }, 1500);
+          scheduleNextStage("drift_detection", 1500);
           return;
         }
 
         // Auto-trigger runtime validation after drift detection passes
         if (stage === "drift_detection" && result.success && result.passed) {
           toast({ title: "🚀 Iniciando Runtime Validation (tsc + vite build via CI)..." });
-          setTimeout(() => {
-            runStage(initiativeId, "runtime_validation");
-          }, 1500);
+          scheduleNextStage("runtime_validation", 1500);
           return;
         }
 
@@ -541,14 +645,14 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
               toast({ variant: "destructive", title: "⚠️ Planning não gerou stories. Execução não iniciada." });
             } else {
               toast({ title: `✅ Planning concluído com ${storiesCount} stories! ${nextChain.label} — iniciando automaticamente...` });
-              setTimeout(() => runStage(initiativeId, nextChain.fn), 1500);
+              scheduleNextStage(nextChain.fn, 1500);
               return;
             }
           } else {
             const isSkipped = result.skipped === true;
             const icon = isSkipped ? "⏭️" : "✅";
             toast({ title: `${icon} ${isSkipped ? "Pulado" : "Concluído"}! ${nextChain.label} — iniciando automaticamente...` });
-            setTimeout(() => runStage(initiativeId, nextChain.fn), 1500);
+            scheduleNextStage(nextChain.fn, 1500);
             return;
           }
         }
@@ -573,6 +677,7 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
             observability_ready: { fn: "observability", label: "📡 System Observability" },
             analytics_ready: { fn: "product_analytics", label: "📊 Product Analytics" },
             behavior_analyzed: { fn: "user_behavior_analysis", label: "🧠 User Behavior Analysis" },
+            user_behavior_analyzed: { fn: "user_behavior_analysis", label: "🧠 User Behavior Analysis" },
             growth_optimized: { fn: "growth_optimization", label: "🚀 Growth Optimization" },
             product_evolved: { fn: "product_evolution", label: "🔄 Product Evolution" },
             architecture_evolved: { fn: "architecture_evolution", label: "🏗️ Architecture Evolution" },
@@ -580,57 +685,81 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
           const next = autoContinueMap[result.new_status];
           if (next) {
             toast({ title: `${next.label} — iniciando automaticamente...` });
-            setTimeout(() => {
-              runStage(initiativeId, next.fn);
-            }, 1500);
+            scheduleNextStage(next.fn, 1500);
             return;
           }
         }
       } catch (e: any) {
-        const isTimeout = e.message?.includes("tempo limite") || e.message?.includes("Failed to send") || e.message?.includes("FunctionsFetchError") || e.message?.includes("AbortError");
-        
-        // Auto-retry execution on timeout — the orchestrator saves progress so retrying continues from where it stopped
+        const errMsg = String(e?.message || "");
+        const isTimeout =
+          errMsg.includes("tempo limite") ||
+          errMsg.includes("timed out") ||
+          errMsg.includes("timeout") ||
+          errMsg.includes("Failed to send") ||
+          errMsg.includes("FunctionsFetchError") ||
+          errMsg.includes("AbortError");
+
+        // Auto-retry execution on timeout (bounded at 5 attempts)
         if (stage === "execution" && isTimeout) {
-          const retryCount = (retryCountRef.current[initiativeId] || 0) + 1;
-          retryCountRef.current[initiativeId] = retryCount;
+          const retryKey = `${initiativeId}:execution`;
+          const retryCount = (retryCountRef.current[retryKey] || 0) + 1;
+          retryCountRef.current[retryKey] = retryCount;
           if (retryCount > 5) {
-            retryCountRef.current[initiativeId] = 0;
+            retryCountRef.current[retryKey] = 0;
             toast({ variant: "destructive", title: "❌ Limite de retries atingido (5×). Verifique a Edge Function de execução." });
             addEvent(initiativeId, stage, `❌ Auto-retry abortado após 5 tentativas`);
             return;
           }
           toast({ title: `⏳ Timeout (tentativa ${retryCount}/5). Continuando execução automaticamente...` });
           addEvent(initiativeId, stage, `⏳ Timeout — auto-retry ${retryCount}/5`);
-          setTimeout(() => {
-            runStage(initiativeId, "execution");
-          }, 3000);
-          return; // Don't clear running state
+          scheduleNextStage("execution", 3000);
+          return;
         }
 
-        // Auto-retry validation on timeout — approved artifacts are persisted, so retrying continues with remaining
+        // Auto-retry validation on timeout (bounded at 3 attempts — fixes infinite loop)
         if (stage === "validation" && isTimeout) {
-          toast({ title: "⏳ Validação: timeout. Continuando automaticamente com próximo lote..." });
-          addEvent(initiativeId, stage, `⏳ Timeout — auto-retrying validação em lotes`);
-          setTimeout(() => {
-            runStage(initiativeId, "validation");
-          }, 3000);
-          return; // Don't clear running state
+          const retryKey = `${initiativeId}:validation`;
+          const retryCount = (retryCountRef.current[retryKey] || 0) + 1;
+          retryCountRef.current[retryKey] = retryCount;
+          if (retryCount > 3) {
+            retryCountRef.current[retryKey] = 0;
+            toast({ variant: "destructive", title: "❌ Validação excedeu limite de retries (3×). Verifique os logs." });
+            addEvent(initiativeId, stage, `❌ Auto-retry de validação abortado após 3 tentativas`);
+            return;
+          }
+          toast({ title: `⏳ Validação: timeout (tentativa ${retryCount}/3). Continuando automaticamente...` });
+          addEvent(initiativeId, stage, `⏳ Timeout — auto-retry validação ${retryCount}/3`);
+          scheduleNextStage("validation", 3000);
+          return;
         }
 
         toast({ variant: "destructive", title: "Erro", description: e.message });
         addEvent(initiativeId, stage, `❌ Erro em ${stage}: ${e.message?.slice(0, 80)}`);
       } finally {
-        setRunning((prev) => {
-          const next = { ...prev };
-          // Only clear if it's still the same stage (not replaced by auto-validation)
-          if (next[initiativeId] === stage) {
+        // Keep running state intact when an auto-chain/retry timer was scheduled
+        if (!willChain) {
+          updateRunning((prev) => {
+            if (prev[initiativeId] !== stage) return prev;
+            const next = { ...prev };
             delete next[initiativeId];
-          }
-          return next;
-        });
+            return next;
+          });
+        }
       }
     },
-    [toast, queryClient, addEvent]
+    [toast, queryClient, addEvent, updateRunning, clearScheduledTimer]
+  );
+
+  const runStage = useCallback(
+    (
+      initiativeId: string,
+      stage: string,
+      comment?: string,
+      publishParams?: { github_token?: string; connection_id?: string; owner: string; repo: string; base_branch: string }
+    ) => {
+      void runStageInternal(initiativeId, stage, comment, publishParams, false);
+    },
+    [runStageInternal]
   );
 
   const rollbackToStage = useCallback(
@@ -646,7 +775,7 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
       architecture: "discovered",
       simulation: "architected",
       preventive_validation: "architecture_simulated",
-      bootstrap: "architecture_validated",
+      bootstrap: "preventive_validated",
       scaffold: "bootstrapped",
       module_graph: "scaffolded",
       dependency_intelligence: "modules_simulated",
@@ -676,6 +805,18 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
     };
       const targetStatus = rollbackMap[macroKey];
       if (!targetStatus) return;
+      clearScheduledTimer(initiativeId);
+      updateRunning((prev) => {
+        if (!prev[initiativeId]) return prev;
+        const next = { ...prev };
+        delete next[initiativeId];
+        return next;
+      });
+      for (const key of Array.from(handledCIRef.current)) {
+        if (key.startsWith(`${initiativeId}:`)) {
+          handledCIRef.current.delete(key);
+        }
+      }
       try {
         const { error } = await supabase
           .from("initiatives")
@@ -688,7 +829,7 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
         toast({ variant: "destructive", title: "Erro no rollback", description: e.message });
       }
     },
-    [toast, queryClient]
+    [toast, queryClient, clearScheduledTimer, updateRunning]
   );
 
   return (

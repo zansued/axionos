@@ -1,6 +1,7 @@
 import { bootstrapPipeline } from "../_shared/pipeline-bootstrap.ts";
 import { jsonResponse, errorResponse, notFoundOrForbiddenResponse } from "../_shared/cors.ts";
 import { isValidUuid } from "../_shared/url-safety.ts";
+import { safeParseAIJson } from "../_shared/text-encoding.ts";
 import { callAI } from "../_shared/ai-client.ts";
 import { pipelineLog, updateInitiative, createJob, completeJob, failJob } from "../_shared/pipeline-helpers.ts";
 import { sanitizePackageJson, DETERMINISTIC_FILES, detectMissingDependencies, autoFixMissingDependencies, FORBIDDEN_RUNTIME_PACKAGES, findBrokenRelativeImports } from "../_shared/code-sanitizers.ts";
@@ -21,6 +22,7 @@ import { atomicGitHubPush } from "../_shared/publish-github.ts";
  */
 
 Deno.serve(async (req) => {
+  const startTime = Date.now();
   const result = await bootstrapPipeline(req, "pipeline-publish", {
     allowedRoles: ["owner", "admin", "editor"],
   });
@@ -140,16 +142,20 @@ Deno.serve(async (req) => {
   let totalTokens = 0, totalCost = 0;
 
   try {
-    // ── Collect artifacts ──
+    // ── Collect artifacts (guard empty ID arrays before .in()) ──
     const { data: stories } = await serviceClient.from("stories").select("id, title").eq("initiative_id", ctx.initiativeId);
     const storyIds = (stories || []).map((s: any) => s.id);
-    const { data: phases } = await serviceClient.from("story_phases").select("id").in("story_id", storyIds);
-    const phaseIds = (phases || []).map((p: any) => p.id);
-    const { data: subtasks } = await serviceClient.from("story_subtasks").select("id, description, file_path, file_type").in("phase_id", phaseIds);
+    const phases = storyIds.length > 0
+      ? (await serviceClient.from("story_phases").select("id").in("story_id", storyIds)).data || []
+      : [];
+    const phaseIds = phases.map((p: any) => p.id);
+    const subtasks = phaseIds.length > 0
+      ? (await serviceClient.from("story_subtasks").select("id, description, file_path, file_type").in("phase_id", phaseIds)).data || []
+      : [];
 
     const subtaskFileMap = new Map<string, { file_path: string | null; file_type: string | null; description: string }>();
-    for (const st of (subtasks || [])) subtaskFileMap.set(st.id, { file_path: st.file_path, file_type: st.file_type, description: st.description });
-    const subtaskIds = (subtasks || []).map((st: any) => st.id);
+    for (const st of subtasks) subtaskFileMap.set(st.id, { file_path: st.file_path, file_type: st.file_type, description: st.description });
+    const subtaskIds = subtasks.map((st: any) => st.id);
 
     const { data: initiativeArtifacts } = await serviceClient.from("agent_outputs")
       .select("id, type, summary, raw_output, subtask_id, status, agents(name, role)")
@@ -163,13 +169,15 @@ Deno.serve(async (req) => {
     });
 
     if (!artifacts || artifacts.length === 0) {
-      await pipelineLog(ctx, "publish_skip", "Nenhum artefato encontrado — execute o pipeline de execução primeiro");
-      await completeJob(ctx, jobId!, { skipped: "no_artifacts", artifacts_found: 0 });
-      return jsonResponse({ success: true, skipped: true, message: "Nenhum artefato encontrado para publicar.", artifacts_found: 0 }, 200, req);
+      const noArtifactsMsg = "Nenhum artefato encontrado para publicar — execute o pipeline de execução primeiro.";
+      await pipelineLog(ctx, "publish_no_artifacts", noArtifactsMsg);
+      if (jobId) await failJob(ctx, jobId, noArtifactsMsg);
+      return jsonResponse({ success: false, error: noArtifactsMsg, message: noArtifactsMsg, artifacts_found: 0 }, 400, req);
     }
 
-    // ═══ Sprint 205: Pre-flight — Validate critical files ═══
-    const CRITICAL_PUBLISH_FILES = ["index.html", "vite.config.ts", "package.json", "tsconfig.json"];
+    // ═══ Sprint 205: Pre-flight — Validate critical files BEFORE masking with DETERMINISTIC_FILES ═══
+    const ESSENTIAL_CRITICAL_FILES = ["index.html", "package.json", "vite.config.ts"];
+    const CRITICAL_PUBLISH_FILES = [...ESSENTIAL_CRITICAL_FILES, "tsconfig.json"];
     const artifactPaths = new Set<string>();
     for (const art of artifacts) {
       const raw = art.raw_output as any;
@@ -177,12 +185,12 @@ Deno.serve(async (req) => {
       const fp = raw?.file_path || si?.file_path;
       if (fp) artifactPaths.add(fp);
     }
-    for (const df of Object.keys(DETERMINISTIC_FILES)) artifactPaths.add(df);
 
     const missingCritical = CRITICAL_PUBLISH_FILES.filter(f => !artifactPaths.has(f));
     if (missingCritical.length > 0) {
       await pipelineLog(ctx, "publish_critical_files_missing",
-        `Arquivos críticos ausentes: ${missingCritical.join(", ")}. Serão auto-injetados.`, { missing: missingCritical });
+        `Arquivos críticos ausentes nos artefatos gerados: ${missingCritical.join(", ")}. Tentando resolver via scaffold.`,
+        { missing: missingCritical });
     }
 
     // ═══ PHASE 1: Pre-flight Checks ═══
@@ -209,8 +217,20 @@ Deno.serve(async (req) => {
 
     if (fileEntries.length === 0) throw new Error("Nenhum arquivo aprovado pronto para publicação");
 
-    // ── Auto-inject deterministic scaffold files ──
+    // ── Auto-inject foundation_scaffold + deterministic scaffold files ──
     const existingPaths = new Set(fileEntries.map(f => f.path));
+    const foundationFiles: Array<{ path?: string; content?: string }> =
+      Array.isArray((initiative.discovery_payload as any)?.foundation_scaffold?.files)
+        ? (initiative.discovery_payload as any).foundation_scaffold.files
+        : [];
+    for (const ff of foundationFiles) {
+      if (ff?.path && typeof ff.content === "string" && ff.content.trim().length > 0 && !existingPaths.has(ff.path)) {
+        const content = ff.path === "package.json" ? sanitizePackageJson(ff.content) : ff.content;
+        fileEntries.push({ path: ff.path, content, type: "scaffold", summary: `Foundation scaffold: ${ff.path}` });
+        existingPaths.add(ff.path);
+      }
+    }
+
     const SCAFFOLD_FILES = [
       "index.html", "vite.config.ts", "tsconfig.json", "tsconfig.node.json",
       "tsconfig.app.json", "postcss.config.js", "tailwind.config.js", "vercel.json",
@@ -222,6 +242,31 @@ Deno.serve(async (req) => {
         fileEntries.push({ path: sp, content: DETERMINISTIC_FILES[sp], type: "scaffold", summary: `Auto-injected: ${sp}` });
         existingPaths.add(sp);
       }
+    }
+
+    // Inject default package.json BEFORE detectMissingDependencies and runDependencyGovernance
+    if (!existingPaths.has("package.json")) {
+      const defaultPkg = {
+        name: repoSlug, version: "1.0.0", type: "module",
+        scripts: { dev: "vite", build: "vite build", preview: "vite preview" },
+        dependencies: { "react": "^18.3.1", "react-dom": "^18.3.1", "react-router-dom": "^6.30.0", "lucide-react": "^0.462.0", "tailwind-merge": "^2.6.0", "clsx": "^2.1.1", "class-variance-authority": "^0.7.1" },
+        devDependencies: { "vite": "^5.4.19", "@vitejs/plugin-react-swc": "^3.11.0", "typescript": "^5.8.3", "tailwindcss": "^3.4.17", "autoprefixer": "^10.4.21", "postcss": "^8.5.6", "@types/react": "^18.3.23", "@types/react-dom": "^18.3.7" },
+      };
+      fileEntries.push({
+        path: "package.json",
+        content: sanitizePackageJson(JSON.stringify(defaultPkg, null, 2)),
+        type: "scaffold",
+        summary: "Auto-injected: package.json",
+      });
+      existingPaths.add("package.json");
+    }
+
+    // Verify essential entrypoints after scaffold resolution (abort if critical files remain missing)
+    const missingAfterScaffold = ESSENTIAL_CRITICAL_FILES.filter(f => !existingPaths.has(f));
+    if (missingAfterScaffold.length > 0) {
+      const msg = `Publicação abortada: arquivos críticos ausentes após resolução de scaffold — ${missingAfterScaffold.join(", ")}`;
+      await pipelineLog(ctx, "publish_missing_critical_abort", msg, { missing: missingAfterScaffold });
+      throw new Error(msg);
     }
 
     // ── Import Integrity Check ──
@@ -269,14 +314,29 @@ Retorne APENAS JSON:
     );
     totalTokens += preflightResult.tokens; totalCost += preflightResult.costUsd;
 
+    const preflightParsed = safeParseAIJson<any>(preflightResult.content);
+    let preflightParseFailed = false;
     let preflight: any;
-    try { preflight = JSON.parse(preflightResult.content); }
-    catch { preflight = { preflight_pass: true, critical_missing: [], warnings: [], ready_files_count: fileEntries.length, summary: "OK", risk_level: "low" }; }
+    if (preflightParsed.ok && preflightParsed.data && typeof preflightParsed.data === "object") {
+      preflight = preflightParsed.data;
+    } else {
+      preflightParseFailed = true;
+      const parseErr = preflightParsed.ok ? "Non-object preflight JSON" : preflightParsed.error;
+      preflight = {
+        preflight_pass: false,
+        critical_missing: [],
+        warnings: [`Falha ao interpretar JSON do pre-flight (fail-closed): ${parseErr}`],
+        ready_files_count: fileEntries.length,
+        summary: `Pre-flight parse failure (fail-closed): ${parseErr}`,
+        risk_level: "high",
+      };
+    }
 
-    // Remove false positives
-    if (Array.isArray(preflight.critical_missing)) {
+    // Remove false positives only when JSON parsed cleanly and missing files were the reason
+    if (!preflightParseFailed && Array.isArray(preflight.critical_missing)) {
+      const originalMissingCount = preflight.critical_missing.length;
       preflight.critical_missing = preflight.critical_missing.filter((f: string) => !existingPaths.has(f));
-      if (preflight.critical_missing.length === 0 && !preflight.preflight_pass) {
+      if (originalMissingCount > 0 && preflight.critical_missing.length === 0 && !preflight.preflight_pass) {
         preflight.preflight_pass = true;
         preflight.risk_level = preflight.warnings?.length > 0 ? "medium" : "low";
         preflight.summary = (preflight.summary || "") + " [auto-resolved: scaffold files present]";
@@ -312,11 +372,16 @@ Retorne APENAS JSON: {"file_path": "${missingFile}", "content": "...", "descript
           );
           totalTokens += patchResult.tokens; totalCost += patchResult.costUsd;
 
-          let patchData: any;
-          try { patchData = JSON.parse(patchResult.content); }
-          catch { patchData = { file_path: missingFile, content: patchResult.content, description: `Generated ${missingFile}` }; }
+          const patchParsed = safeParseAIJson<any>(patchResult.content);
+          const patchData = patchParsed.ok && patchParsed.data && typeof patchParsed.data === "object"
+            ? patchParsed.data
+            : null;
+          if (!patchData) {
+            await pipelineLog(ctx, "patch_repair_parse_failed",
+              `Patch Repair: falha ao parsear JSON para ${missingFile}: ${patchParsed.ok ? "non-object" : patchParsed.error}`);
+          }
 
-          if (patchData?.content && patchData.content.length > 10) {
+          if (patchData?.content && typeof patchData.content === "string" && patchData.content.length > 10) {
             fileEntries.push({ path: missingFile, content: patchData.content, type: "patch_repair", summary: `Patch Repair: ${patchData.description || missingFile}` });
             existingPaths.add(missingFile);
           }
@@ -335,11 +400,13 @@ Retorne APENAS JSON: {"file_path": "${missingFile}", "content": "...", "descript
     }
 
     // ═══ PHASE 1.5: Dependency Governance ═══
+    let depGovernanceRisk: string | null = null;
     try {
       const pkgEntry = fileEntries.find(f => f.path === "package.json");
       if (pkgEntry) {
         const { updatedContent, report } = await runDependencyGovernance(pkgEntry.content);
         pkgEntry.content = updatedContent;
+        depGovernanceRisk = report.risk ?? null;
         await pipelineLog(ctx, "dep_governance_result",
           `${report.summary} | upgrades=${report.upgrades.length} deprecated=${report.deprecated.length} blocked=${report.blocked.length} risk=${report.risk}`);
         if (report.risk === "critical") {
@@ -365,9 +432,15 @@ Retorne APENAS JSON:
     );
     totalTokens += changelogResult.tokens; totalCost += changelogResult.costUsd;
 
-    let changelog: any;
-    try { changelog = JSON.parse(changelogResult.content); }
-    catch { changelog = { changelog_md: `# Changelog\n\n## [1.0.0] - ${new Date().toISOString().split("T")[0]}\n\n### Added\n${fileEntries.map(f => `- ${f.summary}`).join("\n")}`, commit_messages: fileEntries.map(f => `feat: add ${f.path}`), version: "1.0.0", release_title: initiative.title }; }
+    const changelogParsed = safeParseAIJson<any>(changelogResult.content);
+    const changelog = changelogParsed.ok && changelogParsed.data && typeof changelogParsed.data === "object"
+      ? changelogParsed.data
+      : {
+          changelog_md: `# Changelog\n\n## [1.0.0] - ${new Date().toISOString().split("T")[0]}\n\n### Added\n${fileEntries.map(f => `- ${f.summary}`).join("\n")}`,
+          commit_messages: fileEntries.map(f => `feat: add ${f.path}`),
+          version: "1.0.0",
+          release_title: initiative.title,
+        };
 
     fileEntries.push({ path: "CHANGELOG.md", content: changelog.changelog_md || "", type: "content", summary: "Changelog" });
 
@@ -375,24 +448,11 @@ Retorne APENAS JSON:
     const ciWorkflow = generateCIWorkflow(supabaseUrl, ctx.initiativeId, ctx.organizationId);
     fileEntries.push({ path: ".github/workflows/validate.yml", content: ciWorkflow, type: "config", summary: "CI workflow" });
 
-    // ── Ensure critical deploy files ──
+    // ── Ensure critical deploy files (package.json already injected before dependency checks) ──
     const criticalFiles = ["vercel.json", "public/_redirects", "index.html", "vite.config.ts", "tsconfig.json", "tsconfig.node.json", "tsconfig.app.json", "postcss.config.js", "tailwind.config.js"];
-    const requiredFiles: Record<string, string> = {};
     for (const f of criticalFiles) {
-      if (DETERMINISTIC_FILES[f]) requiredFiles[f] = DETERMINISTIC_FILES[f];
-    }
-    if (!fileEntries.some(f => f.path === "package.json")) {
-      const defaultPkg = {
-        name: repoSlug, version: changelog?.version || "1.0.0", type: "module",
-        scripts: { dev: "vite", build: "vite build", preview: "vite preview" },
-        dependencies: { "react": "^18.3.1", "react-dom": "^18.3.1", "react-router-dom": "^6.30.0", "lucide-react": "^0.462.0", "tailwind-merge": "^2.6.0", "clsx": "^2.1.1", "class-variance-authority": "^0.7.1" },
-        devDependencies: { "vite": "^5.4.19", "@vitejs/plugin-react-swc": "^3.11.0", "typescript": "^5.8.3", "tailwindcss": "^3.4.17", "autoprefixer": "^10.4.21", "postcss": "^8.5.6", "@types/react": "^18.3.23", "@types/react-dom": "^18.3.7" },
-      };
-      requiredFiles["package.json"] = sanitizePackageJson(JSON.stringify(defaultPkg, null, 2));
-    }
-    for (const [reqPath, reqContent] of Object.entries(requiredFiles)) {
-      if (!fileEntries.some(f => f.path === reqPath)) {
-        fileEntries.push({ path: reqPath, content: reqContent, type: "config", summary: `Ensure ${reqPath}` });
+      if (DETERMINISTIC_FILES[f] && !fileEntries.some(e => e.path === f)) {
+        fileEntries.push({ path: f, content: DETERMINISTIC_FILES[f], type: "config", summary: `Ensure ${f}` });
       }
     }
 
@@ -400,6 +460,17 @@ Retorne APENAS JSON:
     const { valid: sanitizedEntries, removed } = sanitizeFileEntries(fileEntries);
     if (removed.length > 0) {
       await pipelineLog(ctx, "path_sanitization", `Removidos ${removed.length} paths inválidos ou conflitantes: ${removed.join(", ")}`);
+    }
+
+    // ═══ PHASE 2.5: Pre-push Security scan ═══
+    const allContent = sanitizedEntries.map(f => f.content).join("\n").slice(0, 20000);
+    const publishMatchInput: MatchInput = { status_code: 200, body: allContent };
+    const publishSecReport = evaluateSecurityRules(PIPELINE_SECURITY_RULES, publishMatchInput);
+    if (!publishSecReport.passed) {
+      const logEntry = buildMatcherLogEntry("pipeline-publish", publishSecReport);
+      await pipelineLog(ctx, "security_matcher_flagged",
+        `⚠️ Pre-push security matcher flagged: ${logEntry.matched_rule_ids.join(", ")}`,
+        logEntry as unknown as Record<string, unknown>);
     }
 
     // ═══ PHASE 3: GitHub Push (Atomic) ═══
@@ -421,17 +492,6 @@ Retorne APENAS JSON:
 
     if (pushResult.committedFiles.length === 0) throw new Error("Nenhum arquivo foi commitado com sucesso");
 
-    // ═══ PHASE 3.5: Security scan ═══
-    const allContent = sanitizedEntries.map(f => f.content).join("\n").slice(0, 20000);
-    const publishMatchInput: MatchInput = { status_code: 200, body: allContent };
-    const publishSecReport = evaluateSecurityRules(PIPELINE_SECURITY_RULES, publishMatchInput);
-    if (!publishSecReport.passed) {
-      const logEntry = buildMatcherLogEntry("pipeline-publish", publishSecReport);
-      await pipelineLog(ctx, "security_matcher_flagged",
-        `⚠️ Security matcher flagged: ${logEntry.matched_rule_ids.join(", ")}`,
-        logEntry as unknown as Record<string, unknown>);
-    }
-
     // ═══ PHASE 4: Post-deploy Verification ═══
     await pipelineLog(ctx, "release_verify_start", "Release Agent: Verificando integridade pós-deploy...");
 
@@ -444,9 +504,17 @@ Retorne APENAS JSON:
     );
     totalTokens += verifyResult.tokens; totalCost += verifyResult.costUsd;
 
-    let verification: any;
-    try { verification = JSON.parse(verifyResult.content); }
-    catch { verification = { deploy_healthy: true, files_verified: pushResult.committedFiles.length, missing_critical: [], recommendations: [], summary: "OK", confidence: 80 }; }
+    const verifyParsed = safeParseAIJson<any>(verifyResult.content);
+    const verification = verifyParsed.ok && verifyParsed.data && typeof verifyParsed.data === "object"
+      ? verifyParsed.data
+      : {
+          deploy_healthy: false,
+          files_verified: pushResult.committedFiles.length,
+          missing_critical: [],
+          recommendations: ["Verificar manualmente o repositório publicado — falha ao parsear JSON da verificação pós-deploy."],
+          summary: `Verification parse failure (fail-closed): ${verifyParsed.ok ? "non-object" : verifyParsed.error}`,
+          confidence: 0,
+        };
 
     await persistReview(serviceClient, artifacts[0].id, user.id, "release_verification", "approved", JSON.stringify(verification));
 
@@ -468,8 +536,6 @@ Retorne APENAS JSON:
       }
     } catch (e) { console.error("Brain publish update error:", e); }
 
-    await updateInitiative(ctx, { stage_status: "published" });
-
     // ═══ Sprint 206: PublishConfirmation contract ═══
     const publishConfirmation: PublishConfirmation = {
       schema_version: "1.0",
@@ -487,17 +553,19 @@ Retorne APENAS JSON:
       verification_confidence: verification.confidence || 0,
       security_passed: publishSecReport.passed,
       security_highest_severity: publishSecReport.highest_severity,
-      dep_governance_risk: null,
+      dep_governance_risk: depGovernanceRisk,
       version: changelog.version || "1.0.0",
       published_at: new Date().toISOString(),
     };
 
+    // Single atomic update for stage_status + release metadata (raw object for jsonb)
     await updateInitiative(ctx, {
+      stage_status: "published",
       repo_url: `https://github.com/${pushResult.actualOwner}/${pushResult.actualRepo}`,
       commit_hash: pushResult.commitSha,
-      build_status: preflight.preflight_pass ? "pass" : "fail",
+      build_status: preflight.preflight_pass ? "pass" : "failed",
       deploy_status: "published",
-      publish_confirmation: JSON.stringify(publishConfirmation),
+      publish_confirmation: publishConfirmation,
     });
 
     if (jobId) await completeJob(ctx, jobId, {
@@ -509,7 +577,7 @@ Retorne APENAS JSON:
       verification: { healthy: verification.deploy_healthy, confidence: verification.confidence },
       skipped_files: pushResult.skippedFiles,
       publish_confirmation: publishConfirmation,
-    }, { model: "routed", costUsd: totalCost, durationMs: 0 });
+    }, { model: "routed", costUsd: totalCost, durationMs: Date.now() - startTime });
 
     await pipelineLog(ctx, "pipeline_publish_complete",
       `Release Agent: ${pushResult.committedFiles.length} arquivos publicados em ${pushResult.actualOwner}/${pushResult.actualRepo} v${changelog.version || "1.0.0"} ✅`);

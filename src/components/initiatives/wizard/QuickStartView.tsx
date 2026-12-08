@@ -1,4 +1,4 @@
-import { useState, useMemo } from "react";
+import { useState, useMemo, useEffect } from "react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Input } from "@/components/ui/input";
@@ -10,6 +10,9 @@ import { Badge } from "@/components/ui/badge";
 
 interface Props {
   onAnalyze: (idea: string, referenceUrl?: string, competitor?: string, additionalContext?: string, depth?: string) => void;
+  onManualCreate?: (idea: string, depth?: string) => void;
+  initialIdea?: string;
+  analysisFailed?: boolean;
   isAnalyzing: boolean;
 }
 
@@ -74,13 +77,25 @@ function detectIntent(text: string) {
   };
 }
 
-export function QuickStartView({ onAnalyze, isAnalyzing }: Props) {
-  const [idea, setIdea] = useState("");
+export function QuickStartView({
+  onAnalyze,
+  onManualCreate,
+  initialIdea = "",
+  analysisFailed = false,
+  isAnalyzing,
+}: Props) {
+  const [idea, setIdea] = useState(initialIdea);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [referenceUrl, setReferenceUrl] = useState("");
   const [competitor, setCompetitor] = useState("");
   const [additionalContext, setAdditionalContext] = useState("");
   const [depth, setDepth] = useState("full_pipeline");
+
+  useEffect(() => {
+    if (initialIdea && !idea) {
+      setIdea(initialIdea);
+    }
+  }, [initialIdea, idea]);
 
   const prediction = useMemo(() => detectIntent(idea), [idea]);
 
@@ -251,15 +266,31 @@ export function QuickStartView({ onAnalyze, isAnalyzing }: Props) {
         </div>
       )}
 
-      <Button
-        className="w-full gap-2"
-        onClick={handleSubmit}
-        disabled={!idea.trim()}
-        size="lg"
-      >
-        <Sparkles className="h-4 w-4" />
-        Analyze Idea
-      </Button>
+      <div className="space-y-2">
+        <Button
+          className="w-full gap-2"
+          onClick={handleSubmit}
+          disabled={!idea.trim()}
+          size="lg"
+        >
+          <Sparkles className="h-4 w-4" />
+          Analyze Idea
+        </Button>
+        {onManualCreate && (
+          <Button
+            type="button"
+            variant={analysisFailed ? "secondary" : "ghost"}
+            className="w-full text-xs"
+            size="sm"
+            disabled={!idea.trim()}
+            onClick={() => onManualCreate(idea.trim(), depth)}
+          >
+            {analysisFailed
+              ? "Análise IA falhou — criar iniciativa manualmente"
+              : "Criar manualmente (pular análise de IA)"}
+          </Button>
+        )}
+      </div>
     </div>
   );
 }

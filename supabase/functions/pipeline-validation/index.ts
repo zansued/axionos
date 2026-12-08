@@ -1,6 +1,7 @@
 import { bootstrapPipeline } from "../_shared/pipeline-bootstrap.ts";
 import { jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { callAI } from "../_shared/ai-client.ts";
+import { safeParseAIJson } from "../_shared/text-encoding.ts";
 import { pipelineLog, updateInitiative, createJob, completeJob, failJob } from "../_shared/pipeline-helpers.ts";
 import { generateBrainContext, recordError, updateNodeStatus, getNodeByPath, markErrorFixed } from "../_shared/brain-helpers.ts";
 import { evaluateSecurityRules, PIPELINE_SECURITY_RULES, buildMatcherLogEntry, type MatchInput } from "../_shared/contracts/security-matcher.schema.ts";
@@ -19,6 +20,7 @@ const MAX_FIX_ATTEMPTS = 2;
 const APPROVAL_THRESHOLD = 70;
 
 Deno.serve(async (req) => {
+  const startTime = Date.now();
   const result = await bootstrapPipeline(req, "pipeline-validation");
   if (result instanceof Response) return result;
   const { user, initiative, ctx, serviceClient, apiKey } = result;
@@ -43,14 +45,16 @@ Deno.serve(async (req) => {
   const { data: stories } = await serviceClient.from("stories").select("id").eq("initiative_id", ctx.initiativeId);
   if (!stories || stories.length === 0) {
     if (jobId) await failJob(ctx, jobId, "Nenhuma story encontrada");
-    return errorResponse("Nenhuma story encontrada");
+    return errorResponse("Nenhuma story encontrada", 400, req);
   }
 
   const storyIds = stories.map((s: any) => s.id);
   const { data: phases } = await serviceClient.from("story_phases").select("id").in("story_id", storyIds);
   const phaseIds = (phases || []).map((p: any) => p.id);
-  const { data: subtasks } = await serviceClient.from("story_subtasks").select("id").in("phase_id", phaseIds);
-  const subtaskIds = (subtasks || []).map((st: any) => st.id);
+  const subtasks = phaseIds.length > 0
+    ? (await serviceClient.from("story_subtasks").select("id").in("phase_id", phaseIds)).data || []
+    : [];
+  const subtaskIds = subtasks.map((st: any) => st.id);
 
   const { data: initiativeArtifacts } = await serviceClient.from("agent_outputs")
     .select("id, type, summary, raw_output, agent_id, tokens_used, model_used, status, subtask_id, cost_estimate, agents(name, role)")
@@ -98,17 +102,24 @@ Deno.serve(async (req) => {
           overall_pass: false,
           skipped: "no_artifacts",
         },
-        { model: "none", costUsd: 0, durationMs: 0 }
+        { model: "none", costUsd: 0, durationMs: Date.now() - startTime }
       );
     }
     return jsonResponse({
       success: true,
       artifacts_validated: 0,
+      total: 0,
+      passed: 0,
+      failed: 0,
+      fixed: 0,
+      pending_review: 0,
+      batch_incomplete: false,
+      processed_in_batch: 0,
       overall_pass: false,
       remaining_to_validate: 0,
       message: "Nenhum artefato encontrado — execute o pipeline primeiro",
       job_id: jobId,
-    });
+    }, 200, req);
   }
 
   const artifactsToValidate = artifacts.filter((a: any) => a.status !== "approved" && a.status !== "pending_review");
@@ -116,10 +127,12 @@ Deno.serve(async (req) => {
   const alreadyApproved = artifacts.filter((a: any) => a.status === "approved").length;
   const alreadyEscalated = artifacts.filter((a: any) => a.status === "pending_review").length;
 
-  // All already processed (approved or escalated) -> done
+  // All already processed (approved or escalated) -> done (fail-closed stage transition)
   if (artifactsToValidate.length === 0) {
-    const overallPass = alreadyApproved === total;
-    await updateInitiative(ctx, { stage_status: "ready_to_publish" });
+    const overallPass = total > 0 && alreadyApproved === total;
+    await updateInitiative(ctx, {
+      stage_status: overallPass && alreadyApproved > 0 ? "ready_to_publish" : "validating",
+    });
     await persistExecutionProgress({
       status: "completed",
       current_stage: "validation",
@@ -141,12 +154,25 @@ Deno.serve(async (req) => {
       },
     });
     if (jobId) await completeJob(ctx, jobId, {
-      artifacts_validated: total, passed: alreadyApproved, failed: 0, fixed: 0,
-      escalated: alreadyEscalated,
+      artifacts_validated: total, passed: alreadyApproved, failed: alreadyEscalated, fixed: 0,
+      pending_review: alreadyEscalated, escalated: alreadyEscalated,
       remaining_to_validate: 0, batch_incomplete: false, overall_pass: overallPass,
       skipped: "all_already_processed",
-    }, { model: "routed", costUsd: 0, durationMs: 0 });
-    return jsonResponse({ success: true, overall_pass: overallPass, remaining_to_validate: 0, job_id: jobId });
+    }, { model: "routed", costUsd: 0, durationMs: Date.now() - startTime });
+    return jsonResponse({
+      success: true,
+      artifacts_validated: total,
+      total,
+      passed: alreadyApproved,
+      failed: alreadyEscalated,
+      fixed: 0,
+      pending_review: alreadyEscalated,
+      batch_incomplete: false,
+      processed_in_batch: 0,
+      overall_pass: overallPass,
+      remaining_to_validate: 0,
+      job_id: jobId,
+    }, 200, req);
   }
 
   // Pick ONE artifact to process synchronously
@@ -176,7 +202,7 @@ Deno.serve(async (req) => {
   });
 
   try {
-    await processOneArtifact(artifact, {
+    const procResult = await processOneArtifact(artifact, {
       user, initiative, ctx, serviceClient, apiKey,
       onProgress: async (validationPatch: Record<string, unknown>) => {
         await persistExecutionProgress({
@@ -191,21 +217,30 @@ Deno.serve(async (req) => {
       },
     });
 
-    // After processing, check overall status
-    const safeSubtaskIds = subtaskIds.length > 0 ? subtaskIds : ["__none__"];
-    const { data: artifactsAfter } = await serviceClient.from("agent_outputs")
-      .select("id, status")
-      .in("subtask_id", safeSubtaskIds)
-      .eq("organization_id", ctx.organizationId);
+    // Re-query by initiative_id & organization_id without dropping artifacts where subtask_id IS NULL
+    const { data: artifactsAfterRaw } = await serviceClient.from("agent_outputs")
+      .select("id, status, subtask_id")
+      .eq("organization_id", ctx.organizationId)
+      .eq("initiative_id", ctx.initiativeId);
 
-    const finalArtifacts = artifactsAfter || artifacts;
+    const finalArtifacts = artifactsAfterRaw
+      ? artifactsAfterRaw.filter((a: any) => {
+          if (subtaskIds.length === 0) return true;
+          return !a.subtask_id || subtaskIdSet.has(a.subtask_id);
+        })
+      : artifacts;
+
     const approvedCount = finalArtifacts.filter((a: any) => a.status === "approved").length;
     const escalatedCount = finalArtifacts.filter((a: any) => a.status === "pending_review").length;
     const remainingCount = finalArtifacts.length - approvedCount - escalatedCount;
-    const overallPass = approvedCount === finalArtifacts.length;
+    const overallPass = finalArtifacts.length > 0 && approvedCount === finalArtifacts.length;
     const allProcessed = remainingCount === 0;
+    const fixedInBatch = procResult.outcome === "approved" && procResult.fixAttempts > 0 ? 1 : 0;
 
-    await updateInitiative(ctx, { stage_status: allProcessed ? "ready_to_publish" : "validating" });
+    // Fail-closed: only advance to ready_to_publish when all processed, overallPass, and >= 1 approved
+    await updateInitiative(ctx, {
+      stage_status: allProcessed && overallPass && approvedCount > 0 ? "ready_to_publish" : "validating",
+    });
     await persistExecutionProgress({
       status: allProcessed ? "completed" : "running",
       current_stage: "validation",
@@ -232,12 +267,16 @@ Deno.serve(async (req) => {
     if (jobId) await completeJob(ctx, jobId, {
       artifacts_validated: finalArtifacts.length,
       processed_artifact: artifact.id,
+      processed_in_batch: 1,
       passed: approvedCount,
+      failed: escalatedCount,
+      fixed: fixedInBatch,
+      pending_review: escalatedCount,
       escalated: escalatedCount,
       remaining_to_validate: remainingCount,
       batch_incomplete: !allProcessed,
       overall_pass: overallPass,
-    }, { model: "routed", costUsd: 0, durationMs: 0 });
+    }, { model: "routed", costUsd: procResult.costUsd, durationMs: Date.now() - startTime });
 
     await pipelineLog(ctx, "pipeline_validation_batch_done",
       `Validated 1 artifact (${artifact.summary?.slice(0, 40)}). ${approvedCount}/${finalArtifacts.length} approved, ${escalatedCount} escalated. ${allProcessed ? "ALL PROCESSED" : "More pending..."}`,
@@ -246,13 +285,19 @@ Deno.serve(async (req) => {
     return jsonResponse({
       success: true,
       artifact_id: artifact.id,
-      already_approved: alreadyApproved + approvedCount - artifacts.filter((a: any) => a.status === "approved").length,
+      artifacts_validated: finalArtifacts.length,
+      total: finalArtifacts.length,
+      passed: approvedCount,
+      failed: escalatedCount,
+      fixed: fixedInBatch,
+      pending_review: escalatedCount,
+      already_approved: approvedCount,
       remaining_to_validate: remainingCount,
       batch_incomplete: !allProcessed,
+      processed_in_batch: 1,
       overall_pass: overallPass,
-      total: finalArtifacts.length,
       job_id: jobId,
-    });
+    }, 200, req);
   } catch (e: any) {
     console.error("pipeline-validation error:", e);
     await persistExecutionProgress({
@@ -272,7 +317,7 @@ Deno.serve(async (req) => {
       },
     });
     if (jobId) await failJob(ctx, jobId, e.message || "Validation processing error");
-    return errorResponse(e.message || "Validation processing error", 500);
+    return errorResponse(e.message || "Validation processing error", 500, req);
   }
 });
 
@@ -280,11 +325,21 @@ Deno.serve(async (req) => {
 // Process ONE artifact through the fix loop
 // Optimized: Static + Runtime merged into single AI call
 // ======================================================
-async function processOneArtifact(artifact: any, deps: any) {
+const MAX_FIX_AGENT_CHARS = 24_000;
+
+async function processOneArtifact(
+  artifact: any,
+  deps: any,
+): Promise<{ outcome: "approved" | "escalated"; fixAttempts: number; tokens: number; costUsd: number }> {
   const { user, initiative, ctx, serviceClient, apiKey, onProgress } = deps;
   const isCode = artifact.type === "code";
   let currentText = extractText(artifact.raw_output);
+  let currentStatus: string = artifact.status || "draft";
   let fixAttempts = 0;
+  let accumulatedTokens = Number(artifact.tokens_used || 0);
+  let accumulatedCost = Number(artifact.cost_estimate || 0);
+  let runTokens = 0;
+  let runCostUsd = 0;
   const fixLoopTraceId = crypto.randomUUID();
 
   // Get architecture context (light)
@@ -368,13 +423,30 @@ Return ONLY JSON:
       `Artifact: ${artifact.summary || "N/A"} (${artifact.type}, Loop ${loop}/${MAX_FIX_ATTEMPTS})\n\n${currentText.slice(0, 5000)}`,
       true
     );
+    runTokens += combinedResult.tokens || 0;
+    runCostUsd += combinedResult.costUsd || 0;
 
+    const analysisParsed = safeParseAIJson<any>(combinedResult.content);
     let analysis: any;
-    try { analysis = extractJsonFromResponse(combinedResult.content); }
-    catch { analysis = { static_score: 60, runtime_score: 60, issues: [], security_issues: [], performance_issues: [], summary: "Parse failed", imports_valid: true, type_safety_score: 60, resilience_score: 60 }; }
+    if (analysisParsed.ok && analysisParsed.data && typeof analysisParsed.data === "object") {
+      analysis = analysisParsed.data;
+    } else {
+      const parseErr = analysisParsed.ok ? "Non-object validation JSON" : analysisParsed.error;
+      analysis = {
+        static_score: 60,
+        runtime_score: 60,
+        issues: [{ severity: "error", category: "validation_parse", message: `Parse failed: ${parseErr}`, suggestion: "Re-run validation" }],
+        security_issues: [],
+        performance_issues: [],
+        summary: `Parse failed: ${parseErr}`,
+        imports_valid: false,
+        type_safety_score: 60,
+        resilience_score: 60,
+      };
+    }
 
     await persistValidationRun(serviceClient, artifact.id, isFirstPass ? "combined_analysis" : `combined_revalidation_${loop}`, analysis, combinedResult.durationMs);
-    if (isFirstPass) await persistReview(serviceClient, artifact.id, user.id, "combined_analysis", artifact.status, JSON.stringify(analysis));
+    if (isFirstPass) await persistReview(serviceClient, artifact.id, user.id, "combined_analysis", currentStatus, currentStatus, JSON.stringify(analysis));
 
     // Sprint 203: Structured Fix Loop log — analysis result
     const analysisElapsedMs = Date.now() - attemptStartMs;
@@ -386,9 +458,9 @@ Return ONLY JSON:
       issue_categories: (analysis.issues || []).map((i: any) => i.category).filter(Boolean),
     });
 
-    // Combined score
-    const staticScore = analysis.static_score || 60;
-    const runtimeScore = analysis.runtime_score || 60;
+    // Combined score (use ?? so real score 0 is preserved)
+    const staticScore = analysis.static_score ?? 60;
+    const runtimeScore = analysis.runtime_score ?? 60;
     const combinedScore = Math.round((staticScore + runtimeScore) / 2);
     const blockingIssues = [
       ...(analysis.issues || []).filter((i: any) => i.severity !== "info").map((i: any) => `[${i.category}] ${i.message}`),
@@ -422,20 +494,36 @@ Return ONLY JSON:
           `Security matcher flagged artifact ${artifact.id}: ${logEntry.matched_rule_ids.join(", ")}`, logEntry as unknown as Record<string, unknown>);
       }
 
+      const prevStatus = currentStatus;
+      currentStatus = "approved";
       await serviceClient.from("agent_outputs").update({ status: "approved" }).eq("id", artifact.id);
-      await persistReview(serviceClient, artifact.id, user.id, "auto_approved", artifact.status,
+      await persistReview(serviceClient, artifact.id, user.id, "auto_approved", prevStatus, "approved",
         `${isFirstPass ? "Approved" : `Approved after ${fixAttempts} fix(es)`}. Score: ${combinedScore}/100${!secReport.passed ? ` [security: ${secReport.highest_severity}]` : ""}`);
       await pipelineLog(ctx, "artifact_auto_approved", `${artifact.summary?.slice(0, 40)} approved (${combinedScore}/100, ${fixAttempts} fixes)`);
-      return;
+      return { outcome: "approved", fixAttempts, tokens: runTokens, costUsd: runCostUsd };
     }
 
     // Last attempt -> escalate
     if (loop === MAX_FIX_ATTEMPTS) {
+      const prevStatus = currentStatus;
+      currentStatus = "pending_review";
       await serviceClient.from("agent_outputs").update({ status: "pending_review" }).eq("id", artifact.id);
-      await persistReview(serviceClient, artifact.id, user.id, "escalated_to_human", artifact.status,
+      await persistReview(serviceClient, artifact.id, user.id, "escalated_to_human", prevStatus, "pending_review",
         `Escalated after ${MAX_FIX_ATTEMPTS} attempts. Score: ${combinedScore}/100`);
       await pipelineLog(ctx, "artifact_escalated", `${artifact.summary?.slice(0, 40)} escalated (${combinedScore}/100)`);
-      return;
+      return { outcome: "escalated", fixAttempts, tokens: runTokens, costUsd: runCostUsd };
+    }
+
+    // Skip destructive auto-overwrite when artifact exceeds Fix Agent safe window
+    if (currentText.length > MAX_FIX_AGENT_CHARS) {
+      const prevStatus = currentStatus;
+      currentStatus = "pending_review";
+      await serviceClient.from("agent_outputs").update({ status: "pending_review" }).eq("id", artifact.id);
+      await persistReview(serviceClient, artifact.id, user.id, "escalated_to_human", prevStatus, "pending_review",
+        `Skipped auto-fix overwrite: artifact length (${currentText.length}) exceeds ${MAX_FIX_AGENT_CHARS} chars. Score: ${combinedScore}/100`);
+      await pipelineLog(ctx, "artifact_escalated_oversize",
+        `${artifact.summary?.slice(0, 40)} escalated (${currentText.length} chars > ${MAX_FIX_AGENT_CHARS} limit)`);
+      return { outcome: "escalated", fixAttempts, tokens: runTokens, costUsd: runCostUsd };
     }
 
     // ═══ AGENT 17: Fix Agent ═══
@@ -464,10 +552,23 @@ CRITICAL RULES for Supabase Edge Functions:
 - Use Deno.serve() (native, no import needed)
 - Use Deno.env.get() for environment variables
 - CORS headers must include: authorization, x-client-info, apikey, content-type`,
-      `## Artifact (score: ${combinedScore}/100)\n${currentText.slice(0, 4500)}\n\n## Issues\n${allIssues}${projectTypeContext ? `\n\n## Project Context\n${projectTypeContext.slice(0, 1500)}` : ""}\n\nReturn the COMPLETE corrected output.`
+      `## Artifact (score: ${combinedScore}/100)\n${currentText.slice(0, MAX_FIX_AGENT_CHARS)}\n\n## Issues\n${allIssues}${projectTypeContext ? `\n\n## Project Context\n${projectTypeContext.slice(0, 1500)}` : ""}\n\nReturn the COMPLETE corrected output.`
     );
+    runTokens += fixResult.tokens || 0;
+    runCostUsd += fixResult.costUsd || 0;
+    accumulatedTokens += fixResult.tokens || 0;
+    accumulatedCost += fixResult.costUsd || 0;
 
     const fixedOutput = fixResult.content.replace(/^```[\w]*\n?/, "").replace(/\n?```\s*$/, "").trim();
+    const isTruncatedFix = !fixedOutput || (currentText.length > 500 && fixedOutput.length < currentText.length * 0.3);
+    if (isTruncatedFix) {
+      await pipelineLog(ctx, "fix_agent_truncated_rejected",
+        `Fix #${fixAttempts} rejected for ${artifact.summary?.slice(0, 40)}: output truncated (${fixedOutput.length}/${currentText.length} chars)`);
+      await persistReview(serviceClient, artifact.id, user.id, "fix_agent",
+        currentStatus, currentStatus, `Fix attempt ${fixAttempts}/${MAX_FIX_ATTEMPTS} rejected (truncated output: ${fixedOutput.length}/${currentText.length} chars)`);
+      continue;
+    }
+
     currentText = fixedOutput;
 
     const newRawOutput = isCode
@@ -476,13 +577,24 @@ CRITICAL RULES for Supabase Edge Functions:
 
     await serviceClient.from("agent_outputs").update({
       raw_output: newRawOutput,
-      tokens_used: (artifact.tokens_used || 0) + fixResult.tokens,
-      cost_estimate: Number(artifact.cost_estimate || 0) + fixResult.costUsd,
+      tokens_used: accumulatedTokens,
+      cost_estimate: accumulatedCost,
       updated_at: new Date().toISOString(),
     }).eq("id", artifact.id);
 
+    // Sync fix output to story_subtasks.output so deep_validation and resume read the fixed code
+    if (artifact.subtask_id) {
+      const { error: syncErr } = await serviceClient
+        .from("story_subtasks")
+        .update({ output: fixedOutput })
+        .eq("id", artifact.subtask_id);
+      if (syncErr) {
+        console.error(`[pipeline-validation] Failed to sync fix output to story_subtasks (${artifact.subtask_id}):`, syncErr.message);
+      }
+    }
+
     await persistReview(serviceClient, artifact.id, user.id, "fix_agent",
-      artifact.status, `Fix attempt ${fixAttempts}/${MAX_FIX_ATTEMPTS}. Score before: ${combinedScore}/100`);
+      currentStatus, currentStatus, `Fix attempt ${fixAttempts}/${MAX_FIX_ATTEMPTS}. Score before: ${combinedScore}/100`);
 
     // Sprint 203: Structured Fix Loop log — fix result
     await pipelineLog(ctx, "fix_loop_fix_applied", `Fix Loop fix applied: attempt=${fixAttempts}, artifact=${artifact.id}`, {
@@ -495,6 +607,8 @@ CRITICAL RULES for Supabase Edge Functions:
     await pipelineLog(ctx, "fix_agent_attempt",
       `Fix #${fixAttempts} for ${artifact.summary?.slice(0, 40)} (score: ${combinedScore})`);
   }
+
+  return { outcome: "escalated", fixAttempts, tokens: runTokens, costUsd: runCostUsd };
 }
 
 // ── Helpers ──
@@ -522,32 +636,6 @@ async function mergeExecutionProgress(
   return next;
 }
 
-function extractJsonFromResponse(response: string): unknown {
-  let cleaned = response
-    .replace(/```json\s*/gi, "")
-    .replace(/```\s*/g, "")
-    .trim();
-
-  const jsonStart = cleaned.search(/[\{\[]/);
-  const jsonEnd = cleaned.lastIndexOf(jsonStart !== -1 && cleaned[jsonStart] === '[' ? ']' : '}');
-
-  if (jsonStart === -1 || jsonEnd === -1) {
-    throw new Error("No JSON object found in response");
-  }
-
-  cleaned = cleaned.substring(jsonStart, jsonEnd + 1);
-
-  try {
-    return JSON.parse(cleaned);
-  } catch {
-    cleaned = cleaned
-      .replace(/,\s*}/g, "}")
-      .replace(/,\s*]/g, "]")
-      .replace(/[\x00-\x1F\x7F]/g, "");
-    return JSON.parse(cleaned);
-  }
-}
-
 function extractText(raw: any): string {
   if (typeof raw === "string") return raw;
   if (typeof raw === "object") return raw?.text || raw?.content || JSON.stringify(raw);
@@ -555,16 +643,25 @@ function extractText(raw: any): string {
 }
 
 async function persistValidationRun(client: any, artifactId: string, type: string, data: any, duration: number) {
+  const score = data.score ?? data.static_score ?? data.runtime_score ?? 0;
   await client.from("validation_runs").insert({
     artifact_id: artifactId, type,
-    result: (data.score || data.static_score || data.runtime_score || 0) >= 70 ? "pass" : "warning",
+    result: score >= 70 ? "pass" : "warning",
     logs: JSON.stringify(data), duration: duration || 0,
   });
 }
 
-async function persistReview(client: any, outputId: string, userId: string, action: string, prevStatus: string, comment: string) {
+async function persistReview(
+  client: any,
+  outputId: string,
+  userId: string,
+  action: string,
+  prevStatus: string,
+  newStatus: string,
+  comment: string,
+) {
   await client.from("artifact_reviews").insert({
     output_id: outputId, reviewer_id: userId, action,
-    previous_status: prevStatus, new_status: prevStatus, comment,
+    previous_status: prevStatus, new_status: newStatus, comment,
   });
 }

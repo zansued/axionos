@@ -8,6 +8,7 @@ import { jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { pipelineLog, updateInitiative, createJob, completeJob, failJob } from "../_shared/pipeline-helpers.ts";
 import { upsertNode, recordError, generateBrainContext, upsertPreventionRule } from "../_shared/brain-helpers.ts";
 import { callAI } from "../_shared/ai-client.ts";
+import { base64ToUtf8, safeParseAIJson } from "../_shared/text-encoding.ts";
 import { recordRepairEvidence } from "../_shared/repair/repair-evidence-recorder.ts";
 import { normalizeErrorSignature } from "../_shared/repair/error-signature-normalizer.ts";
 import { evaluateSecurityRules, PIPELINE_SECURITY_RULES, buildMatcherLogEntry, type MatchInput } from "../_shared/contracts/security-matcher.schema.ts";
@@ -17,6 +18,7 @@ import { evaluateSecurityRules, PIPELINE_SECURITY_RULES, buildMatcherLogEntry, t
 // ═══════════════════════════════════════════════
 
 const MAX_ATTEMPTS = 5;
+const MAX_AI_REPAIR_FILE_CHARS = 20_000;
 const GITHUB_API = "https://api.github.com";
 
 interface BuildError {
@@ -253,19 +255,7 @@ function generateStructuralPatches(errors: BuildError[]): FilePatch[] {
         break;
 
       case "syntax_error":
-        // Syntax errors in known files get safe templates
-        if (err.file.endsWith(".tsx") || err.file.endsWith(".ts")) {
-          const isComponent = err.file.includes("src/");
-          if (isComponent && !patchedPaths.has(err.file)) {
-            const componentName = err.file.split("/").pop()?.replace(/\.\w+$/, "") || "Component";
-            patches.push({
-              path: err.file,
-              content: `// Auto-repaired by AxionOS Build Repair Engine\nfunction ${componentName}() {\n  return <div>${componentName}</div>\n}\n\nexport default ${componentName}\n`,
-              reason: `fix: replace syntax-error file ${err.file} with safe template`,
-            });
-            patchedPaths.add(err.file);
-          }
-        }
+        // Handled by AI contextual repair with full file context (never overwrite with a JSX stub)
         break;
     }
   }
@@ -291,7 +281,7 @@ async function getGitHubFileContent(
     );
     if (!resp.ok) { await resp.text(); return null; }
     const data = await resp.json();
-    return data.content ? atob(data.content.replace(/\n/g, "")) : null;
+    return data.content ? base64ToUtf8(data.content) : null;
   } catch { return null; }
 }
 
@@ -308,7 +298,10 @@ async function atomicCommit(
     `${GITHUB_API}/repos/${owner}/${repo}/git/ref/heads/${branch}`,
     { headers: ghHeaders },
   );
-  if (!refResp.ok) throw new Error(`Branch '${branch}' not found`);
+  if (!refResp.ok) {
+    await refResp.text().catch(() => {});
+    throw new Error(`Branch '${branch}' not found`);
+  }
   const refData = await refResp.json();
   const baseSha = refData.object.sha;
 
@@ -317,7 +310,10 @@ async function atomicCommit(
     `${GITHUB_API}/repos/${owner}/${repo}/git/commits/${baseSha}`,
     { headers: ghHeaders },
   );
-  if (!baseCommitResp.ok) throw new Error("Failed to get base commit");
+  if (!baseCommitResp.ok) {
+    await baseCommitResp.text().catch(() => {});
+    throw new Error("Failed to get base commit");
+  }
   const baseCommit = await baseCommitResp.json();
 
   // Create blobs
@@ -365,12 +361,13 @@ async function atomicCommit(
   if (!commitResp.ok) throw new Error(`Commit failed: ${await commitResp.text()}`);
   const newCommit = await commitResp.json();
 
-  // Update ref
+  // Update ref (fast-forward only; never force-push over concurrent commits)
   const updateResp = await fetch(
     `${GITHUB_API}/repos/${owner}/${repo}/git/refs/heads/${branch}`,
-    { method: "PATCH", headers: ghHeaders, body: JSON.stringify({ sha: newCommit.sha, force: true }) },
+    { method: "PATCH", headers: ghHeaders, body: JSON.stringify({ sha: newCommit.sha, force: false }) },
   );
   if (!updateResp.ok) throw new Error(`Ref update failed: ${await updateResp.text()}`);
+  await updateResp.text().catch(() => {});
 
   return { sha: newCommit.sha, files: committedFiles };
 }
@@ -382,27 +379,28 @@ async function atomicCommit(
 Deno.serve(async (req) => {
   const result = await bootstrapPipeline(req, "autonomous-build-repair");
   if (result instanceof Response) return result;
-  const { initiative, ctx, serviceClient } = result;
+  const { initiative, ctx, serviceClient, body } = result;
 
-  const body = await req.clone().json().catch(() => ({}));
-  const attempt = Math.min(body.attempt || 1, MAX_ATTEMPTS);
-  const buildLog = body.build_log || "";
+  const attempt = Math.max(1, Number(body.attempt) || 1);
+  const buildLog = typeof body.build_log === "string" ? body.build_log : "";
 
   const jobId = await createJob(ctx, "autonomous_build_repair", { attempt });
+  let jobFinalized = false;
   const startTime = Date.now();
+  let errors: BuildError[] = [];
 
   try {
-    // Stop condition
+    // Stop condition (checked BEFORE any clamping so attempt > MAX_ATTEMPTS terminates)
     if (attempt > MAX_ATTEMPTS) {
       await pipelineLog(ctx, "build_repair_max_attempts",
         `⛔ Build Repair atingiu ${MAX_ATTEMPTS} tentativas. Intervenção manual necessária.`);
-      if (jobId) await failJob(ctx, jobId, `Max attempts (${MAX_ATTEMPTS}) reached`);
+      if (jobId) {
+        await failJob(ctx, jobId, `Max attempts (${MAX_ATTEMPTS}) reached`);
+        jobFinalized = true;
+      }
       await updateInitiative(ctx, { stage_status: "repair_failed" });
-      return jsonResponse({ success: false, message: `Max repair attempts reached`, attempt });
+      return jsonResponse({ success: false, message: "Max repair attempts reached", attempt }, 200, req);
     }
-
-    await updateInitiative(ctx, { stage_status: "repairing_build" });
-    await pipelineLog(ctx, "build_repair_start", `🔧 Autonomous Build Repair — Tentativa ${attempt}/${MAX_ATTEMPTS}`);
 
     // ── 1. Load build log from initiative if not provided ──
     let effectiveLog = buildLog;
@@ -411,16 +409,26 @@ Deno.serve(async (req) => {
       effectiveLog = progress.ci_build_log || progress.deploy_error || progress.build_log || "";
     }
 
-    if (!effectiveLog) {
+    if (!effectiveLog || !effectiveLog.trim()) {
       await pipelineLog(ctx, "build_repair_no_log", "⚠️ No build log available — skipping repair");
-      if (jobId) await completeJob(ctx, jobId, { skipped: true, reason: "no_build_log" }, {});
-      await updateInitiative(ctx, { stage_status: "build_repaired" });
-      return jsonResponse({ success: true, skipped: true, message: "No build log to analyze" });
+      if (jobId) {
+        await failJob(ctx, jobId, "no_build_log");
+        jobFinalized = true;
+      }
+      return jsonResponse({
+        success: false,
+        skipped: true,
+        reason: "no_build_log",
+        message: "No build log to analyze",
+      }, 400, req);
     }
+
+    await updateInitiative(ctx, { stage_status: "repairing_build" });
+    await pipelineLog(ctx, "build_repair_start", `🔧 Autonomous Build Repair — Tentativa ${attempt}/${MAX_ATTEMPTS}`);
 
     // ── 2. Classify errors + security matcher scan ──
     await pipelineLog(ctx, "build_repair_classify", "📋 Classifying build errors...");
-    const errors = classifyBuildErrors(effectiveLog);
+    errors = classifyBuildErrors(effectiveLog);
 
     // Security matcher: scan build log for secrets, auth failures, cross-tenant leaks
     const repairMatchInput: MatchInput = { status_code: 200, body: effectiveLog.slice(0, 15000) };
@@ -561,19 +569,37 @@ Deno.serve(async (req) => {
     if (codeErrors.length > 0) {
       const affectedFiles = [...new Set(codeErrors.map(e => e.file).filter(f => f !== "unknown"))];
       const fileContents: Record<string, string> = {};
+      const skippedLargeFiles = new Set<string>();
 
       await Promise.allSettled(
         affectedFiles.slice(0, 10).map(async (filePath) => {
           const content = await getGitHubFileContent(ghHeaders, owner, repo, branch, filePath);
-          if (content) fileContents[filePath] = content;
+          if (content !== null) {
+            if (content.length > MAX_AI_REPAIR_FILE_CHARS) {
+              skippedLargeFiles.add(filePath);
+              console.warn(
+                `Skipping AI repair for ${filePath}: ${content.length} chars exceeds ${MAX_AI_REPAIR_FILE_CHARS} limit`
+              );
+            } else {
+              fileContents[filePath] = content;
+            }
+          }
         }),
       );
 
-      const brainContext = await generateBrainContext(ctx);
-      const apiKey = Deno.env.get("LOVABLE_API_KEY") || "";
+      if (skippedLargeFiles.size > 0) {
+        await pipelineLog(ctx, "build_repair_skipped_large_files",
+          `⚠️ Skipped ${skippedLargeFiles.size} file(s) exceeding ${MAX_AI_REPAIR_FILE_CHARS} chars to avoid truncation`,
+          { files: [...skippedLargeFiles] });
+      }
 
-      const fixResult = await callAI(apiKey,
-        `You are the AxionOS Autonomous Build Repair Agent. Fix code errors to make the project compile.
+      const repairableErrors = codeErrors.filter((e) => !skippedLargeFiles.has(e.file));
+      if (repairableErrors.length > 0) {
+        const brainContext = await generateBrainContext(ctx);
+        const apiKey = Deno.env.get("LOVABLE_API_KEY") || "";
+
+        const fixResult = await callAI(apiKey,
+          `You are the AxionOS Autonomous Build Repair Agent. Fix code errors to make the project compile.
 
 RULES:
 - Return ONLY valid JSON
@@ -587,30 +613,41 @@ Return format:
     { "path": "src/file.tsx", "content": "...complete fixed file...", "reason": "fix: description" }
   ]
 }`,
-        `## Build Errors (${codeErrors.length}):
-${codeErrors.map(e => `- [${e.category}] ${e.file}:${e.line || "?"} — ${e.message}`).join("\n")}
+          `## Build Errors (${repairableErrors.length}):
+${repairableErrors.map(e => `- [${e.category}] ${e.file}:${e.line || "?"} — ${e.message}`).join("\n")}
 
 ## File Contents:
 ${Object.entries(fileContents).map(([path, code]) =>
-  `### ${path}\n\`\`\`\n${code.slice(0, 3000)}\n\`\`\``
+  `### ${path}\n\`\`\`\n${code}\n\`\`\``
 ).join("\n\n")}
 
 ## Project Context:
 ${brainContext.slice(0, 2000)}`,
-        true,
-      );
-      totalTokens += fixResult.tokens;
-      totalCost += fixResult.costUsd;
+          true,
+        );
+        totalTokens += fixResult.tokens;
+        totalCost += fixResult.costUsd;
 
-      try {
-        const parsed = JSON.parse(fixResult.content);
-        aiPatches = (parsed.patches || []).map((p: any) => ({
-          path: p.path,
-          content: p.content,
-          reason: p.reason || `fix: resolve build error in ${p.path}`,
-        }));
-      } catch {
-        console.error("Failed to parse AI fix response");
+        const parsedFix = safeParseAIJson<{ patches?: Array<{ path?: string; content?: string; reason?: string }> }>(
+          fixResult.content,
+        );
+        if (parsedFix.ok) {
+          aiPatches = (parsedFix.data?.patches || [])
+            .filter((p): p is { path: string; content: string; reason?: string } =>
+              typeof p?.path === "string" &&
+              p.path.trim().length > 0 &&
+              typeof p?.content === "string" &&
+              p.content.length > 0 &&
+              !skippedLargeFiles.has(p.path.trim())
+            )
+            .map((p) => ({
+              path: p.path.trim(),
+              content: p.content,
+              reason: p.reason || `fix: resolve build error in ${p.path.trim()}`,
+            }));
+        } else {
+          console.error("Failed to parse AI fix response:", parsedFix.error);
+        }
       }
     }
 
@@ -626,9 +663,12 @@ ${brainContext.slice(0, 2000)}`,
 
     if (allPatches.length === 0) {
       await pipelineLog(ctx, "build_repair_no_patches", "⚠️ No patches generated — manual intervention needed");
-      if (jobId) await failJob(ctx, jobId, "No patches generated");
+      if (jobId) {
+        await failJob(ctx, jobId, "No patches generated");
+        jobFinalized = true;
+      }
       await updateInitiative(ctx, { stage_status: "repair_failed" });
-      return jsonResponse({ success: false, message: "No patches generated", errors: errors.length, attempt });
+      return jsonResponse({ success: false, message: "No patches generated", errors: errors.length, attempt }, 200, req);
     }
 
     // ── 6. Apply patches via atomic commit ──
@@ -718,46 +758,71 @@ ${brainContext.slice(0, 2000)}`,
       );
     }
 
-    // ── 10. Update artifact statuses for fixed files ──
+    // ── 10. Update artifact statuses & sync subtask outputs for fixed files ──
     const fixedPaths = commit.files;
+    const fixedOutputIds: string[] = [];
     if (fixedPaths.length > 0) {
+      const committedPathSet = new Set(fixedPaths);
+      const committedPatches = allPatches.filter((p) => committedPathSet.has(p.path));
+
       // Find agent_outputs (code artifacts) linked to this initiative whose files were fixed
+      // Valid public.output_status enum values: 'draft' | 'pending_review' | 'approved' | 'rejected' | 'deployed'
       const { data: outputs } = await serviceClient
         .from("agent_outputs")
-        .select("id, raw_output, status")
+        .select("id, raw_output, status, subtask_id")
         .eq("initiative_id", ctx.initiativeId)
-        .in("status", ["draft", "failed", "review", "rework"]);
+        .in("status", ["draft", "pending_review", "rejected"]);
 
       if (outputs && outputs.length > 0) {
         for (const output of outputs) {
           const raw = output.raw_output as any;
-          const filePath = raw?.file_path || raw?.path || raw?.filePath || "";
-          const isFixed = fixedPaths.some(fp =>
-            fp === filePath || filePath.endsWith(fp) || fp.endsWith(filePath)
-          );
-          if (isFixed) {
+          const rawPath = raw?.file_path || raw?.path || raw?.filePath || "";
+          const filePath = typeof rawPath === "string" ? rawPath.trim().replace(/^\/+/, "") : "";
+          if (!filePath) continue;
+
+          const matchedPatch = committedPatches.find((patch) => {
+            const fp = patch.path.trim().replace(/^\/+/, "");
+            return (
+              Boolean(fp) &&
+              (fp === filePath || filePath.endsWith(`/${fp}`) || fp.endsWith(`/${filePath}`))
+            );
+          });
+
+          if (matchedPatch) {
+            fixedOutputIds.push(output.id);
             await serviceClient
               .from("agent_outputs")
-              .update({ status: "validated" as any, updated_at: new Date().toISOString() })
+              .update({ status: "pending_review", updated_at: new Date().toISOString() })
               .eq("id", output.id);
+
+            // Sync fixed file content back to story_subtasks.output when subtask_id matches
+            if (output.subtask_id) {
+              await serviceClient
+                .from("story_subtasks")
+                .update({ output: matchedPatch.content })
+                .eq("id", output.subtask_id);
+            }
+
             await pipelineLog(ctx, "build_repair_artifact_updated",
-              `✅ Artifact ${output.id} status → validated (file: ${filePath})`);
+              `✅ Artifact ${output.id} status → pending_review (file: ${filePath})`);
           }
         }
       }
 
-      // Also update code_artifacts build_status for fixed files
-      const { data: codeArts } = await serviceClient
-        .from("code_artifacts")
-        .select("id, output_id")
-        .in("output_id", (outputs || []).map(o => o.id));
+      // Also update code_artifacts build_status ONLY for fixedOutputIds
+      if (fixedOutputIds.length > 0) {
+        const { data: codeArts } = await serviceClient
+          .from("code_artifacts")
+          .select("id, output_id")
+          .in("output_id", fixedOutputIds);
 
-      if (codeArts && codeArts.length > 0) {
-        for (const ca of codeArts) {
-          await serviceClient
-            .from("code_artifacts")
-            .update({ build_status: "repaired", test_status: "pending" })
-            .eq("id", ca.id);
+        if (codeArts && codeArts.length > 0) {
+          for (const ca of codeArts) {
+            await serviceClient
+              .from("code_artifacts")
+              .update({ build_status: "repaired", test_status: "pending" })
+              .eq("id", ca.id);
+          }
         }
       }
     }
@@ -788,6 +853,7 @@ ${brainContext.slice(0, 2000)}`,
         patches_applied: commit.files.length,
         commit_sha: commit.sha,
       }, { model: "routed", costUsd: totalCost, durationMs });
+      jobFinalized = true;
     }
 
     await pipelineLog(ctx, "build_repair_complete",
@@ -804,11 +870,13 @@ ${brainContext.slice(0, 2000)}`,
       commit_sha: commit.sha,
       files: commit.files,
       repair_attempts: repairAttempts,
-    });
+    }, 200, req);
 
   } catch (e) {
     console.error("autonomous-build-repair error:", e);
-    if (jobId) await failJob(ctx, jobId, e instanceof Error ? e.message : "Unknown error");
+    if (jobId && !jobFinalized) {
+      await failJob(ctx, jobId, e instanceof Error ? e.message : "Unknown error");
+    }
 
     // ── Self-Healing: Canon Retrieval + Architecture Promotion (Phase 8) ──
     try {
@@ -843,41 +911,50 @@ ${brainContext.slice(0, 2000)}`,
 
       // 3. Propose architecture promotion if repair failed with high-severity errors
       if (attempt >= MAX_ATTEMPTS - 1 && canonEntries && canonEntries.length > 0) {
-        await serviceClient.from("architecture_simulation_proposals").insert({
-          organization_id: ctx.organizationId,
-          initiative_id: ctx.initiativeId,
-          proposal_type: "self_healing_promotion",
-          title: `Architecture repair proposal from failed build repair (attempt ${attempt})`,
-          description: `Build repair exhausted ${attempt} attempts. Error: ${errorMsg}. Canon entries consulted: ${canonContext.map((c: any) => c.title).join(", ")}`,
-          impact_assessment: {
-            error_pattern: errorPattern,
-            canon_entries_consulted: canonContext,
-            repair_attempts_exhausted: attempt,
-            requires_structural_change: true,
-          },
-          status: "proposed",
-          risk_posture: "medium",
-        }).then(() => {
-          console.log("[Self-Healing] Architecture promotion proposal created");
-        }).catch((promErr: any) => {
-          console.warn("[Self-Healing] Failed to create promotion proposal:", promErr.message);
-        });
+        try {
+          const { error: promErr } = await serviceClient.from("architecture_simulation_proposals").insert({
+            organization_id: ctx.organizationId,
+            initiative_id: ctx.initiativeId,
+            proposal_type: "self_healing_promotion",
+            title: `Architecture repair proposal from failed build repair (attempt ${attempt})`,
+            description: `Build repair exhausted ${attempt} attempts. Error: ${errorMsg}. Canon entries consulted: ${canonContext.map((c: any) => c.title).join(", ")}`,
+            impact_assessment: {
+              error_pattern: errorPattern,
+              canon_entries_consulted: canonContext,
+              repair_attempts_exhausted: attempt,
+              requires_structural_change: true,
+            },
+            status: "proposed",
+            risk_posture: "medium",
+          });
+          if (promErr) {
+            console.warn("[Self-Healing] Failed to create promotion proposal:", promErr.message);
+          } else {
+            console.log("[Self-Healing] Architecture promotion proposal created");
+          }
+        } catch (promErr: any) {
+          console.warn("[Self-Healing] Failed to create promotion proposal:", promErr?.message || String(promErr));
+        }
       }
 
       // 4. Record self-healing evidence
-      await serviceClient.from("action_audit_events").insert({
-        organization_id: ctx.organizationId,
-        action_id: `repair-${ctx.initiativeId}-${attempt}`,
-        event_type: "self_healing.canon_consulted",
-        reason: `Repair failed. Canon entries consulted: ${canonContext.length}. Promotion proposed: ${attempt >= MAX_ATTEMPTS - 1}`,
-        actor_type: "system",
-      }).catch(() => {});
+      try {
+        await serviceClient.from("action_audit_events").insert({
+          organization_id: ctx.organizationId,
+          action_id: `repair-${ctx.initiativeId}-${attempt}`,
+          event_type: "self_healing.canon_consulted",
+          reason: `Repair failed. Canon entries consulted: ${canonContext.length}. Promotion proposed: ${attempt >= MAX_ATTEMPTS - 1}`,
+          actor_type: "system",
+        });
+      } catch {
+        // Best-effort audit insert
+      }
 
     } catch (selfHealErr) {
       console.warn("[Self-Healing] Canon retrieval fallback failed:", selfHealErr);
     }
 
     await updateInitiative(ctx, { stage_status: "validating" }); // rollback
-    return errorResponse(e instanceof Error ? e.message : "Unknown error");
+    return errorResponse(e instanceof Error ? e.message : "Unknown error", 500, req);
   }
 });

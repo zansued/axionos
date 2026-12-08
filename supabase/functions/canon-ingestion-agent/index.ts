@@ -31,8 +31,11 @@ Deno.serve(async (req) => {
     const FIRECRAWL_API_KEY = Deno.env.get("FIRECRAWL_SELF_HOSTED_KEY") || Deno.env.get("FIRECRAWL_API_KEY");
     if (!FIRECRAWL_API_KEY) return errorResponse("FIRECRAWL API KEY not configured", 500, req);
 
-    const LOVABLE_API_KEY = Deno.env.get("LOVABLE_API_KEY");
-    if (!LOVABLE_API_KEY) return errorResponse("LOVABLE_API_KEY not configured", 500, req);
+    const LOVABLE_API_KEY = Deno.env.get("LOVABLE_API_KEY") || "";
+    const initialAiConfig = getAIConfig();
+    if (!initialAiConfig.key && !LOVABLE_API_KEY) {
+      return errorResponse("AI API key not configured (OPENAI_API_KEY, DEEPSEEK_API_KEY, or LOVABLE_API_KEY)", 500, req);
+    }
 
     let body: Record<string, unknown>;
     try { body = await req.json(); } catch { return errorResponse("Invalid JSON body", 400, req); }
@@ -200,15 +203,26 @@ Deno.serve(async (req) => {
 
           console.log("Extracting patterns via LLM...");
           
-          // Build provider chain with failover: primary config → Lovable Gateway
+          // Build provider chain with failover: primary config → DeepSeek (if distinct) → Lovable Gateway
           const aiConfig = getAIConfig();
+          const DEEPSEEK_URL = "https://api.deepseek.com/v1/chat/completions";
+          const DEEPSEEK_API_KEY = Deno.env.get("DEEPSEEK_API_KEY") || "";
           const LOVABLE_GW_URL = "https://ai.gateway.lovable.dev/v1/chat/completions";
-          const providerChain = [
-            { url: aiConfig.url, key: aiConfig.key, model: aiConfig.model, label: "primary" },
-          ];
-          // Add Lovable Gateway as fallback if primary is different
+          const providerChain: Array<{ url: string; key: string; model: string; label: string }> = [];
+          if (aiConfig.key) {
+            providerChain.push({ url: aiConfig.url, key: aiConfig.key, model: aiConfig.model, label: "primary" });
+          }
+          if (aiConfig.url !== DEEPSEEK_URL && DEEPSEEK_API_KEY) {
+            providerChain.push({
+              url: DEEPSEEK_URL,
+              key: DEEPSEEK_API_KEY,
+              model: Deno.env.get("DEEPSEEK_MODEL_FAST") || "deepseek-chat",
+              label: "deepseek",
+            });
+          }
+          // Add Lovable Gateway as fallback if primary is different (explicit OpenAI model, never Gemini)
           if (aiConfig.url !== LOVABLE_GW_URL && LOVABLE_API_KEY) {
-            providerChain.push({ url: LOVABLE_GW_URL, key: LOVABLE_API_KEY, model: "google/gemini-2.5-flash", label: "lovable-gateway" });
+            providerChain.push({ url: LOVABLE_GW_URL, key: LOVABLE_API_KEY, model: "openai/gpt-5-mini", label: "lovable-gateway" });
           }
 
           const llmBody = {

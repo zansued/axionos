@@ -8,6 +8,7 @@
 import { bootstrapPipeline } from "../_shared/pipeline-bootstrap.ts";
 import { jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { callAI } from "../_shared/ai-client.ts";
+import { safeParseAIJson } from "../_shared/text-encoding.ts";
 import { pipelineLog, updateInitiative, createJob, completeJob, failJob, recordAgentMessage } from "../_shared/pipeline-helpers.ts";
 import { populateManifestFromSubtasks } from "../_shared/file-manifest-helpers.ts";
 import { generateBrainContext, recordError } from "../_shared/brain-helpers.ts";
@@ -27,6 +28,7 @@ const TIME_BUDGET_MS = 110_000; // 110s — leave 40s buffer before Deno's ~150s
 
 Deno.serve(async (req) => {
   const startTime = Date.now();
+  const runStartedAt = new Date(startTime).toISOString();
   const result = await bootstrapPipeline(req, "pipeline-execution-orchestrator", {
     allowedRoles: ["owner", "admin", "editor"],
   });
@@ -102,19 +104,16 @@ Deno.serve(async (req) => {
 
     if (!stories?.length) {
       const { data: allStories } = await serviceClient.from("stories")
-        .select("id, title, description")
+        .select("id, title, description, status")
         .eq("initiative_id", ctx.initiativeId);
-      
+
       if (allStories?.length) {
-        await serviceClient.from("stories")
-          .update({ status: "todo" })
-          .eq("initiative_id", ctx.initiativeId)
-          .in("status", ["done", "completed"]);
+        // Inspect all stories' subtasks before changing story statuses so completed stories
+        // are not left stuck in "in_progress" on an already-finished re-run.
         stories = allStories;
-        pipelineLog(ctx, "stories_reset", `${allStories.length} stories resetadas para re-execução`).catch(() => {});
       } else {
         if (masterJobId) await failJob(ctx, masterJobId, "No stories found for initiative");
-        return errorResponse("Nenhuma story encontrada — execute o Planning primeiro. Acesse a página de Planejamento e gere as stories antes de executar o pipeline.", 400);
+        return errorResponse("Nenhuma story encontrada — execute o Planning primeiro. Acesse a página de Planejamento e gere as stories antes de executar o pipeline.", 400, req);
       }
     }
 
@@ -179,38 +178,58 @@ Deno.serve(async (req) => {
       }
     } catch {}
 
-    // ── Collect subtasks ──
+    // ── Collect subtasks (only mark stories/phases in_progress when they have runnable work) ──
     const allSubtasks: Array<{
       id: string; file_path: string | null; file_type: string | null;
       description: string; story_id: string; sort_order: number; phase_id: string;
     }> = [];
     const allProjectFiles: { file_path: string; description: string }[] = [];
+    const completedSubtaskIds: string[] = [];
+    let previouslyCompletedCount = 0;
+    let previouslyCompletedFileCount = 0;
+    let previouslyFailedCount = 0;
+    const phasesToInProgress: string[] = [];
+    const phasesToCompleted: string[] = [];
+    const storiesToInProgress: string[] = [];
+    const storiesToDone: string[] = [];
 
     for (const story of stories) {
-      await serviceClient.from("stories").update({ status: "in_progress" }).eq("id", story.id);
       const { data: phases } = await serviceClient.from("story_phases")
         .select("id, name, sort_order, story_subtasks(id, description, status, sort_order, file_path, file_type)")
         .eq("story_id", story.id).order("sort_order");
 
+      let storyHasRunnable = false;
+      let storyHasFailed = false;
+      let storyCompletedCount = 0;
+
       for (const phase of (phases || [])) {
-        await serviceClient.from("story_phases").update({ status: "in_progress" }).eq("id", phase.id);
-        for (const st of (phase.story_subtasks || [])) {
+        const phaseSubtasks = phase.story_subtasks || [];
+        let phaseHasRunnable = false;
+        let phaseHasFailed = false;
+        let phaseCompletedCount = 0;
+
+        for (const st of phaseSubtasks) {
           // Sprint 202: Skip already-completed subtasks (idempotency for re-invocations)
           if (st.status === "completed" || st.status === "done") {
+            previouslyCompletedCount++;
+            phaseCompletedCount++;
+            storyCompletedCount++;
             if (st.file_path) {
-              // Load existing output for context injection
-              const { data: existingOutput } = await serviceClient
-                .from("story_subtasks")
-                .select("output")
-                .eq("id", st.id)
-                .single();
-              if (existingOutput?.output && st.file_path) {
-                allProjectFiles.push({ file_path: st.file_path, description: st.description });
-              }
+              previouslyCompletedFileCount++;
+              completedSubtaskIds.push(st.id);
+              allProjectFiles.push({ file_path: st.file_path, description: st.description });
             }
             continue;
           }
+          if (st.status === "failed") {
+            previouslyFailedCount++;
+            phaseHasFailed = true;
+            storyHasFailed = true;
+            continue;
+          }
           if (st.status !== "pending" && st.status !== "in_progress") continue;
+          phaseHasRunnable = true;
+          storyHasRunnable = true;
           allSubtasks.push({
             id: st.id, file_path: st.file_path, file_type: st.file_type,
             description: st.description, story_id: story.id, sort_order: st.sort_order,
@@ -218,41 +237,115 @@ Deno.serve(async (req) => {
           });
           if (st.file_path) allProjectFiles.push({ file_path: st.file_path, description: st.description });
         }
+
+        if (phaseHasRunnable) {
+          phasesToInProgress.push(phase.id);
+        } else if (phaseSubtasks.length > 0 && phaseCompletedCount === phaseSubtasks.length && !phaseHasFailed) {
+          phasesToCompleted.push(phase.id);
+        }
+      }
+
+      if (storyHasRunnable) {
+        storiesToInProgress.push(story.id);
+      } else if (storyCompletedCount > 0 && !storyHasFailed) {
+        storiesToDone.push(story.id);
       }
     }
 
-    // Sprint 202: If no subtasks to execute (all completed from previous run), finalize
+    // Apply story/phase status updates accurately without stranding completed stories in "in_progress"
+    if (phasesToCompleted.length > 0) {
+      await serviceClient.from("story_phases").update({ status: "completed" }).in("id", phasesToCompleted);
+    }
+    if (storiesToDone.length > 0) {
+      await serviceClient.from("stories").update({ status: "done" }).in("id", storiesToDone);
+    }
+    if (phasesToInProgress.length > 0) {
+      await serviceClient.from("story_phases").update({ status: "in_progress" }).in("id", phasesToInProgress);
+    }
+    if (storiesToInProgress.length > 0) {
+      await serviceClient.from("stories").update({ status: "in_progress" }).in("id", storiesToInProgress);
+    }
+
+    // Sprint 202: If no subtasks to execute, handle previously-failed vs all-completed cleanly
     if (allSubtasks.length === 0) {
+      if (previouslyCompletedCount === 0 && previouslyFailedCount > 0) {
+        const failMsg = `Execução sem subtasks pendentes: 0 concluídas e ${previouslyFailedCount} com falha.`;
+        await pipelineLog(ctx, "orchestrator_failed", failMsg, { failed: previouslyFailedCount });
+        await serviceClient.from("initiatives").update({
+          stage_status: "in_progress",
+          execution_progress: {
+            current: previouslyFailedCount, total: previouslyFailedCount, percent: 100,
+            executed: 0, failed: previouslyFailedCount, code_files: 0, tokens: 0, cost_usd: 0,
+            current_file: null, current_agent: null,
+            current_subtask_id: null, current_subtask_description: null,
+            current_story_id: null, current_stage: "execution",
+            chain_of_agents: true, status: "failed",
+            started_at: runStartedAt, completed_at: new Date().toISOString(),
+            scheduler: "swarm", waves_executed: 0, max_workers: MAX_WORKERS,
+            incremental: true, skipped: 0, savings_percent: 0,
+          },
+        }).eq("id", ctx.initiativeId);
+        if (masterJobId) await failJob(ctx, masterJobId, failMsg);
+        return jsonResponse({
+          success: false, error: failMsg, executed: 0, failed: previouslyFailedCount, code_files: 0,
+          tokens: 0, cost_usd: 0, job_id: masterJobId,
+          batch_incomplete: false, all_previously_completed: false,
+        }, 500, req);
+      }
+
       await pipelineLog(ctx, "all_subtasks_complete", "All subtasks already completed — finalizing");
 
       await serviceClient.from("initiatives").update({
         stage_status: "validating",
         execution_progress: {
-          current: 0, total: 0, percent: 100,
-          executed: 0, failed: 0, code_files: 0, tokens: 0, cost_usd: 0,
+          current: previouslyCompletedCount, total: previouslyCompletedCount, percent: 100,
+          executed: 0, failed: previouslyFailedCount, code_files: previouslyCompletedFileCount, tokens: 0, cost_usd: 0,
           current_file: null, current_agent: null,
           current_subtask_id: null, current_subtask_description: null,
           current_story_id: null, current_stage: "execution",
-          chain_of_agents: true, status: "completed", completed_at: new Date().toISOString(),
+          chain_of_agents: true, status: "completed",
+          started_at: runStartedAt, completed_at: new Date().toISOString(),
           scheduler: "swarm", waves_executed: 0, max_workers: MAX_WORKERS,
-          incremental: true, skipped: 0, savings_percent: 0,
+          incremental: true, skipped: previouslyCompletedCount, savings_percent: previouslyCompletedCount > 0 ? 100 : 0,
           resumed_from_previous: true,
         },
       }).eq("id", ctx.initiativeId);
 
       if (masterJobId) await completeJob(ctx, masterJobId, {
         resumed: true, all_complete: true, batch_incomplete: false,
+        skipped: previouslyCompletedCount, code_files: previouslyCompletedFileCount,
       }, { model: "routed", costUsd: 0, durationMs: Date.now() - startTime });
 
       return jsonResponse({
-        success: true, executed: 0, failed: 0, code_files: 0,
+        success: true, executed: 0, failed: previouslyFailedCount,
+        code_files: previouslyCompletedFileCount, skipped: previouslyCompletedCount,
         tokens: 0, cost_usd: 0, job_id: masterJobId,
         batch_incomplete: false, all_previously_completed: true,
-      });
+      }, 200, req);
     }
 
     const projectStructure = allProjectFiles.map(f => `- ${f.file_path}: ${f.description}`).join("\n");
     const generatedFiles: Record<string, string> = {};
+
+    // Batch-fetch already-completed subtask outputs so Wave 2+ resumed workers see dependency code
+    if (completedSubtaskIds.length > 0) {
+      for (let i = 0; i < completedSubtaskIds.length; i += 500) {
+        const chunk = completedSubtaskIds.slice(i, i + 500);
+        const { data: completedOutputs, error: completedErr } = await serviceClient
+          .from("story_subtasks")
+          .select("id, file_path, output")
+          .in("id", chunk);
+        if (completedErr) {
+          console.error("[orchestrator] Failed to batch-load completed subtask outputs:", completedErr.message);
+        } else {
+          for (const row of (completedOutputs || [])) {
+            if (row.file_path && row.output) {
+              generatedFiles[row.file_path] = row.output;
+            }
+          }
+        }
+      }
+    }
 
     // ── Incremental Detection ──
     const incremental = await computeIncrementalDiff(ctx, allSubtasks.map(st => ({ ...st, story_id: st.story_id })));
@@ -341,7 +434,7 @@ Deno.serve(async (req) => {
       current_wave: snapshot.currentWave ?? null,
       total_waves: dag.waves.length,
       chain_of_agents: true,
-      started_at: new Date().toISOString(),
+      started_at: runStartedAt,
       status: "running",
       scheduler: "swarm",
       incremental: true,
@@ -444,6 +537,10 @@ Deno.serve(async (req) => {
         integrationAgent: effectiveIntegration ? { id: effectiveIntegration.id, name: effectiveIntegration.name, role: effectiveIntegration.role, description: effectiveIntegration.description } : null,
       };
 
+      const workerController = new AbortController();
+      const workerTimeout = setTimeout(() => {
+        workerController.abort(new Error(`Worker request timed out after 60000ms (${node.filePath})`));
+      }, 60_000);
       try {
         const workerUrl = `${supabaseUrl}/functions/v1/pipeline-execution-worker`;
         const resp = await fetch(workerUrl, {
@@ -453,12 +550,19 @@ Deno.serve(async (req) => {
             "Content-Type": "application/json",
           },
           body: JSON.stringify(workerPayload),
+          signal: workerController.signal,
         });
 
-        const workerResult = await resp.json();
+        const rawBody = await resp.text();
+        let workerResult: any = null;
+        try {
+          workerResult = rawBody ? JSON.parse(rawBody) : null;
+        } catch {
+          throw new Error(`Worker returned non-JSON response (HTTP ${resp.status}): ${rawBody.slice(0, 200)}`);
+        }
 
-        if (!resp.ok || !workerResult.success) {
-          throw new Error(workerResult.error || `Worker returned status ${resp.status}`);
+        if (!resp.ok || !workerResult?.success) {
+          throw new Error(workerResult?.error || `Worker returned status ${resp.status}`);
         }
 
         if (workerResult.codeContent) {
@@ -492,6 +596,8 @@ Deno.serve(async (req) => {
           } catch {}
           console.error(`[orchestrator] Node ${node.filePath} failed permanently:`, err);
         }
+      } finally {
+        clearTimeout(workerTimeout);
       }
 
       await updateProgress({
@@ -593,29 +699,99 @@ Deno.serve(async (req) => {
       }
     }
 
-    // ── Check remaining pending subtasks ──
-    const { count: remainingPending } = await serviceClient.from("story_subtasks")
-      .select("*", { count: "exact", head: true })
-      .in("story_id", stories.map(s => s.id))
-      .eq("status", "pending");
+    // ── Check remaining pending subtasks via story_phases (story_subtasks has phase_id, not story_id) ──
+    let remainingPending = 0;
+    const storyIdsForCheck = stories.map(s => s.id);
+    if (storyIdsForCheck.length > 0) {
+      const { data: allPhases, error: phasesErr } = await serviceClient
+        .from("story_phases")
+        .select("id")
+        .in("story_id", storyIdsForCheck);
+      if (phasesErr) {
+        console.error("[orchestrator] Failed to query story_phases for pending check:", phasesErr.message);
+        if (timeBudgetExceeded) {
+          remainingPending = Math.max(0, totalNodes - executedCount - failedCount);
+        }
+      } else {
+        const allPhaseIds = (allPhases || []).map((p: any) => p.id);
+        if (allPhaseIds.length > 0) {
+          const { count: pendingCount, error: pendingErr } = await serviceClient
+            .from("story_subtasks")
+            .select("*", { count: "exact", head: true })
+            .in("phase_id", allPhaseIds)
+            .eq("status", "pending");
+          if (pendingErr) {
+            console.error("[orchestrator] Failed to query remaining pending subtasks:", pendingErr.message);
+            if (timeBudgetExceeded) {
+              remainingPending = Math.max(0, totalNodes - executedCount - failedCount);
+            }
+          } else {
+            remainingPending = pendingCount || 0;
+          }
+        }
+      }
+    }
 
-    const batchIncomplete = timeBudgetExceeded && (remainingPending || 0) > 0;
+    const batchIncomplete = timeBudgetExceeded && remainingPending > 0;
 
     if (!batchIncomplete) {
-      // ── Finalize stories/phases ──
+      // ── Finalize stories/phases (accept both "completed" and "done" subtask statuses) ──
       for (const story of stories) {
         const { data: phases } = await serviceClient.from("story_phases")
           .select("id").eq("story_id", story.id);
         for (const phase of (phases || [])) {
-          const { count: pending } = await serviceClient.from("story_subtasks")
+          const { count: uncompleted } = await serviceClient.from("story_subtasks")
             .select("*", { count: "exact", head: true })
-            .eq("phase_id", phase.id).neq("status", "completed");
-          if (pending === 0) await serviceClient.from("story_phases").update({ status: "completed" }).eq("id", phase.id);
+            .eq("phase_id", phase.id)
+            .neq("status", "completed")
+            .neq("status", "done");
+          if (uncompleted === 0) await serviceClient.from("story_phases").update({ status: "completed" }).eq("id", phase.id);
         }
         const { count: pendingPhases } = await serviceClient.from("story_phases")
           .select("*", { count: "exact", head: true })
-          .eq("story_id", story.id).neq("status", "completed");
+          .eq("story_id", story.id)
+          .neq("status", "completed")
+          .neq("status", "done");
         if (pendingPhases === 0) await serviceClient.from("stories").update({ status: "done" }).eq("id", story.id);
+      }
+
+      // ── Fail-closed when 100% of executed subtasks failed ──
+      if (executedCount === 0 && failedCount > 0) {
+        const failureMsg = `Execução falhou: 0 subtasks concluídas, ${failedCount} falha(s) em ${waveNum} wave(s).`;
+        await serviceClient.from("initiatives").update({
+          stage_status: "in_progress",
+          execution_progress: {
+            current: failedCount, total: totalNodes, percent: totalNodes > 0 ? Math.round((failedCount / totalNodes) * 100) : 100,
+            executed: 0, failed: failedCount,
+            code_files: codeFilesGenerated, tokens: totalTokens, cost_usd: totalCost,
+            current_file: null, current_agent: null,
+            current_subtask_id: null, current_subtask_description: null,
+            current_story_id: null, current_stage: "execution",
+            chain_of_agents: true, status: "failed",
+            started_at: runStartedAt, completed_at: new Date().toISOString(),
+            scheduler: "swarm", waves_executed: waveNum, max_workers: MAX_WORKERS,
+            incremental: true, skipped: skippedCount,
+            savings_percent: incremental.stats.savingsPercent,
+            error: failureMsg,
+          },
+        }).eq("id", ctx.initiativeId);
+
+        if (masterJobId) await failJob(ctx, masterJobId, failureMsg);
+
+        await pipelineLog(ctx, "orchestrator_failed", failureMsg, {
+          total_tokens: totalTokens, cost_usd: totalCost, failed: failedCount, waves: waveNum, skipped: skippedCount,
+        });
+
+        return jsonResponse({
+          success: false, error: failureMsg, executed: 0, failed: failedCount,
+          code_files: codeFilesGenerated, tokens: totalTokens, cost_usd: totalCost,
+          job_id: masterJobId, waves_executed: waveNum, skipped: skippedCount,
+          scheduler: "swarm", max_workers: MAX_WORKERS,
+          savings_percent: incremental.stats.savingsPercent,
+          batch_incomplete: false,
+          remaining_to_execute: remainingPending,
+          auto_continue: false,
+        }, 500, req);
       }
 
       // ── Final progress ──
@@ -628,7 +804,8 @@ Deno.serve(async (req) => {
           current_file: null, current_agent: null,
           current_subtask_id: null, current_subtask_description: null,
           current_story_id: null, current_stage: "execution",
-          chain_of_agents: true, status: "completed", completed_at: new Date().toISOString(),
+          chain_of_agents: true, status: "completed",
+          started_at: runStartedAt, completed_at: new Date().toISOString(),
           scheduler: "swarm", waves_executed: waveNum, max_workers: MAX_WORKERS,
           incremental: true, skipped: skippedCount,
           savings_percent: incremental.stats.savingsPercent,
@@ -656,15 +833,17 @@ Deno.serve(async (req) => {
           `Projeto: "${initiative.title}", ${executedCount} arquivos gerados em ${waveNum} waves, ${failedCount} falhas. Scheduler: Swarm com ${MAX_WORKERS} workers.`,
           true
         );
-        const parsed = JSON.parse(memResult.content);
-        const agentIds = squadMembers.map((sm: any) => sm.agents?.id).filter(Boolean);
-        for (const mem of (parsed.memories || []).slice(0, 5)) {
-          for (const aid of agentIds) {
-            await serviceClient.from("agent_memory").insert({
-              agent_id: aid, organization_id: ctx.organizationId, initiative_id: ctx.initiativeId,
-              memory_type: mem.type || "lesson_learned", key: (mem.key || "").slice(0, 200),
-              value: (mem.value || "").slice(0, 500), scope: "organization",
-            });
+        const memParsed = safeParseAIJson<{ memories?: Array<{ key?: string; value?: string; type?: string }> }>(memResult.content);
+        if (memParsed.ok && memParsed.data && Array.isArray(memParsed.data.memories)) {
+          const agentIds = squadMembers.map((sm: any) => sm.agents?.id).filter(Boolean);
+          for (const mem of memParsed.data.memories.slice(0, 5)) {
+            for (const aid of agentIds) {
+              await serviceClient.from("agent_memory").insert({
+                agent_id: aid, organization_id: ctx.organizationId, initiative_id: ctx.initiativeId,
+                memory_type: mem.type || "lesson_learned", key: (mem.key || "").slice(0, 200),
+                value: (mem.value || "").slice(0, 500), scope: "organization",
+              });
+            }
           }
         }
       } catch {}
@@ -697,7 +876,7 @@ Deno.serve(async (req) => {
           incremental: true, skipped: skippedCount,
           savings_percent: incremental.stats.savingsPercent,
           batch_incomplete: true, remaining: remainingPending,
-          started_at: new Date().toISOString(),
+          started_at: runStartedAt,
         },
       }).eq("id", ctx.initiativeId);
 
@@ -707,7 +886,7 @@ Deno.serve(async (req) => {
         total_tokens: totalTokens, waves_executed: waveNum,
         scheduler: "swarm", max_workers: MAX_WORKERS,
         skipped: skippedCount, savings_percent: incremental.stats.savingsPercent,
-        batch_incomplete: true, remaining_to_execute: remainingPending || 0,
+        batch_incomplete: true, remaining_to_execute: remainingPending,
         pause_reason: "time_budget", auto_continue: true,
       }, { model: "routed", costUsd: totalCost, durationMs: Date.now() - startTime });
 
@@ -716,9 +895,8 @@ Deno.serve(async (req) => {
         { executed: executedCount, remaining: remainingPending }
       );
 
-      // Sprint 202: Auto-continue — fire-and-forget self-invocation
-      // The master job is already completed, so this new invocation gets a fresh slot
-      // Wrapped in Promise.resolve to ensure fetch is dispatched before response returns
+      // Sprint 202: Auto-continue — register with EdgeRuntime.waitUntil so the runtime
+      // does not cancel the self-invocation when this HTTP response flushes.
       try {
         const continueUrl = `${supabaseUrl}/functions/v1/pipeline-execution-orchestrator`;
         const continuationPromise = fetch(continueUrl, {
@@ -728,15 +906,17 @@ Deno.serve(async (req) => {
             "Content-Type": "application/json",
           },
           body: JSON.stringify({ initiativeId: ctx.initiativeId }),
-        });
-        // Await the fetch initiation but don't block on full response
-        continuationPromise.then(res => {
+        }).then(async (res) => {
           if (!res.ok) {
-            console.error(`[orchestrator] Auto-continue returned ${res.status}: ${res.statusText}`);
+            const errBody = await res.text().catch(() => "");
+            console.error(`[orchestrator] Auto-continue returned ${res.status}: ${res.statusText} ${errBody.slice(0, 200)}`);
+          } else {
+            await res.text().catch(() => {});
           }
-        }).catch(err => {
+        }).catch((err) => {
           console.error("[orchestrator] Auto-continue invocation failed:", err);
         });
+        (globalThis as any).EdgeRuntime?.waitUntil?.(continuationPromise);
       } catch (err) {
         console.error("[orchestrator] Auto-continue setup failed:", err);
       }
@@ -749,12 +929,12 @@ Deno.serve(async (req) => {
       scheduler: "swarm", max_workers: MAX_WORKERS,
       savings_percent: incremental.stats.savingsPercent,
       batch_incomplete: batchIncomplete,
-      remaining_to_execute: remainingPending || 0,
+      remaining_to_execute: remainingPending,
       auto_continue: batchIncomplete,
-    });
+    }, 200, req);
 
   } catch (e) {
     if (masterJobId) await failJob(ctx, masterJobId, e instanceof Error ? e.message : "Unknown error");
-    return errorResponse(e instanceof Error ? e.message : "Unknown error");
+    return errorResponse(e instanceof Error ? e.message : "Unknown error", 500, req);
   }
 });

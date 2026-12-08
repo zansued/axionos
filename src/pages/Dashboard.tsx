@@ -284,15 +284,24 @@ export default function Dashboard() {
   const { user, loading } = useAuth();
 
   React.useEffect(() => {
-    if (user) {
+    if (!loading && user) {
       const saved = sessionStorage.getItem(IDEA_KEY);
-      if (saved) {
-        sessionStorage.removeItem(IDEA_KEY);
+      if (saved && saved.trim()) {
+        // Forward pending idea captured on LandingPage to Projects wizard (consumed there)
+        navigate("/builder/projects", { replace: true });
       }
     }
-  }, [user]);
+  }, [user, loading, navigate]);
 
-  if (!loading && user) {
+  if (loading) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-background">
+        <div className="h-8 w-8 animate-spin rounded-full border-4 border-primary border-t-transparent" />
+      </div>
+    );
+  }
+
+  if (user) {
     return (
       <AppLayout>
         <OperationalDashboard />

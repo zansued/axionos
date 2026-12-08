@@ -1,15 +1,16 @@
 import { handleCors, jsonResponse, errorResponse, notFoundOrForbiddenResponse } from "../_shared/cors.ts";
 import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 import { isValidUuid } from "../_shared/url-safety.ts";
+import { callAI, getAIConfig } from "../_shared/ai-client.ts";
 
 /**
- * artifact-web-fix: Agente especializado que pesquisa soluções na web
+ * artifact-web-fix: Agente especializado que pesquisa soluções técnicas
  * e aplica contexto enriquecido para corrigir artefatos escalados.
  * 
  * Fluxo:
  * 1. Carrega o artefato e suas revisões (para entender os problemas)
  * 2. Extrai o erro/bloqueio principal
- * 3. Pesquisa na web usando Lovable AI para obter contexto técnico
+ * 3. Pesquisa soluções usando o cliente de IA canônico (OpenAI / DeepSeek / Gateway)
  * 4. Aplica correção com contexto enriquecido
  * 5. Atualiza o artefato com a correção
  */
@@ -100,25 +101,29 @@ Deno.serve(async (req) => {
       }
     }
 
-    // 5. Use Lovable AI to research the error and generate fix
-    const LOVABLE_API_KEY = Deno.env.get("LOVABLE_API_KEY");
-    if (!LOVABLE_API_KEY) {
-      return errorResponse("LOVABLE_API_KEY not configured", 500, req);
+    // 5. Use canonical AI client (OpenAI / DeepSeek / Lovable Gateway) to research the error and generate fix
+    const aiConfig = getAIConfig();
+    if (!aiConfig.key) {
+      return errorResponse(
+        "AI API key not configured (OPENAI_API_KEY, DEEPSEEK_API_KEY, or LOVABLE_API_KEY)",
+        500,
+        req,
+      );
     }
 
+    const validInitiativeId =
+      initiative_id && isValidUuid(initiative_id)
+        ? initiative_id
+        : (typeof artifact.initiative_id === "string" && isValidUuid(artifact.initiative_id)
+          ? artifact.initiative_id
+          : undefined);
+
     // Step A: Research the problem
-    const researchResponse = await fetch("https://ai.gateway.lovable.dev/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${LOVABLE_API_KEY}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: "google/gemini-2.5-flash",
-        messages: [
-          {
-            role: "system",
-            content: `You are a senior TypeScript/Deno developer. Research and provide the correct implementation for a coding issue.
+    let researchInsight = "";
+    try {
+      const researchResult = await callAI(
+        "",
+        `You are a senior TypeScript/Deno developer. Research and provide the correct implementation for a coding issue.
 Focus on:
 - Correct Supabase client API usage (createClient from @supabase/supabase-js)
 - Correct Deno imports and patterns
@@ -127,10 +132,7 @@ Focus on:
 
 Provide ONLY the technical solution — correct code patterns, correct types, correct imports.
 Be specific and cite the actual API signatures.`,
-          },
-          {
-            role: "user",
-            content: `Error/Issue: ${errorPattern}
+        `Error/Issue: ${errorPattern}
 
 Artifact summary: ${artifact.summary || "N/A"}
 Artifact type: ${artifact.type}
@@ -143,33 +145,27 @@ ${artifactText.slice(0, 2000)}
 ${projectContext}
 
 What is the correct implementation? Provide the exact code patterns needed.`,
-          },
-        ],
-      }),
-    });
-
-    if (!researchResponse.ok) {
-      const errText = await researchResponse.text();
-      console.error("AI research failed:", researchResponse.status, errText);
-      return jsonResponse({ error: "AI research failed", status: researchResponse.status }, 500, req);
+        false,
+        2,
+        false,
+        "fix_orchestrator",
+        artifact.organization_id,
+        validInitiativeId,
+        true,
+      );
+      researchInsight = researchResult.content || "";
+    } catch (researchErr) {
+      console.error("AI research failed:", researchErr);
+      return errorResponse("AI research failed", 500, req);
     }
 
-    const researchData = await researchResponse.json();
-    const researchInsight = researchData.choices?.[0]?.message?.content || "";
-
     // Step B: Apply fix with enriched context
-    const fixResponse = await fetch("https://ai.gateway.lovable.dev/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${LOVABLE_API_KEY}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: "google/gemini-2.5-flash",
-        messages: [
-          {
-            role: "system",
-            content: `You are a Fix Agent with web-researched context. Apply the researched solution to fix this artifact.
+    let fixedContent = "";
+    let fixModel = aiConfig.model;
+    try {
+      const fixResult = await callAI(
+        "",
+        `You are a Fix Agent with web-researched context. Apply the researched solution to fix this artifact.
 Return ONLY the complete corrected code/content. No markdown wrapping, no explanation — just the fixed artifact.
 
 Key rules:
@@ -178,10 +174,7 @@ Key rules:
 - Apply CORS headers correctly
 - Use Deno.env.get() for secrets
 - Do NOT define custom SupabaseClient interfaces — use the SDK's types`,
-          },
-          {
-            role: "user",
-            content: `## Research Findings
+        `## Research Findings
 ${researchInsight.slice(0, 3000)}
 
 ## Original Artifact
@@ -192,19 +185,21 @@ ${reviewContext}
 ${projectContext}
 
 Return the COMPLETE corrected artifact.`,
-          },
-        ],
-      }),
-    });
-
-    if (!fixResponse.ok) {
-      const errText = await fixResponse.text();
-      console.error("AI fix failed:", fixResponse.status, errText);
+        false,
+        2,
+        false,
+        "fix_orchestrator",
+        artifact.organization_id,
+        validInitiativeId,
+        true,
+      );
+      fixedContent = fixResult.content || "";
+      fixModel = fixResult.model || aiConfig.model;
+    } catch (fixErr) {
+      console.error("AI fix failed:", fixErr);
       return errorResponse("AI fix failed", 500, req);
     }
 
-    const fixData = await fixResponse.json();
-    let fixedContent = fixData.choices?.[0]?.message?.content || "";
     fixedContent = fixedContent.replace(/^```[\w]*\n?/, "").replace(/\n?```\s*$/, "").trim();
 
     if (!fixedContent || fixedContent.length < 50) {
@@ -230,7 +225,7 @@ Return the COMPLETE corrected artifact.`,
       action: "web_research_fix",
       previous_status: artifact.status,
       new_status: "pending_review",
-      comment: `Correção via pesquisa web (Lovable AI). Insight: ${researchInsight.slice(0, 200)}...`,
+      comment: `Correção via pesquisa assistida por IA (${fixModel}). Insight: ${researchInsight.slice(0, 200)}...`,
     });
 
     return jsonResponse({

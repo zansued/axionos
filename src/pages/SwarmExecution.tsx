@@ -135,42 +135,27 @@ export default function SwarmExecution() {
   };
 
   const handleAiPlan = async () => {
-    if (!aiObjective.trim()) {
+    const trimmed = aiObjective.trim();
+    if (!trimmed) {
       toast.error("Descreva o objetivo da campanha");
       return;
     }
     setAiPlanning(true);
-    setAiResult(null);
     try {
-      const { data, error } = await supabase.functions.invoke("ai-campaign-planner", {
-        body: { objective: aiObjective },
-      });
-      if (error) throw error;
-      if (data?.error) throw new Error(data.error);
-      setAiResult(data?.plan || data?.result || JSON.stringify(data, null, 2));
-
-      // Auto-fill form if AI returns structured data
-      if (data?.campaign_name) setFormName(data.campaign_name);
-      if (data?.campaign_description) setFormDesc(data.campaign_description);
-      if (data?.first_task) setFormTaskDesc(data.first_task);
-      if (data?.manager_goal) setFormManagerGoal(data.manager_goal);
-      if (data?.executor_goal) setFormExecutorGoal(data.executor_goal);
-
-      toast.success("Plano gerado pela IA com sucesso");
-    } catch (e: any) {
-      // Fallback: show a helpful message even if edge function doesn't exist yet
+      const titleSuffix = trimmed.length > 50 ? `${trimmed.slice(0, 50)}…` : trimmed;
+      const taskSnippet = trimmed.length > 60 ? `${trimmed.slice(0, 60)}…` : trimmed;
       setAiResult(
-        `📋 Sugestão de Campanha para: "${aiObjective}"\n\n` +
-        `• Nome: Campanha — ${aiObjective.slice(0, 50)}\n` +
-        `• Agente Gestor: Coordenar análise e revisão do objetivo\n` +
-        `• Agente Executor: Executar as tarefas planejadas com qualidade\n` +
-        `• Primeira Tarefa: Analisar escopo e requisitos de "${aiObjective.slice(0, 40)}"\n\n` +
-        `💡 Preencha o formulário de criação com base nesta sugestão.`
+        `📋 Sugestão estruturada de campanha para: "${trimmed}"\n\n` +
+        `• Nome: Campanha — ${titleSuffix}\n` +
+        `• Agente Gestor: Coordenar análise, decomposição e revisão do objetivo\n` +
+        `• Agente Executor: Executar as tarefas planejadas com validação de saída\n` +
+        `• Primeira Tarefa: Analisar escopo e requisitos de "${taskSnippet}"\n\n` +
+        `💡 Revise e ajuste os campos do formulário antes de iniciar a campanha.`
       );
-      setFormName(`Campanha — ${aiObjective.slice(0, 50)}`);
-      setFormDesc(aiObjective);
-      setFormTaskDesc(`Analisar escopo e requisitos de: ${aiObjective}`);
-      toast.info("Sugestão local gerada (edge function não disponível)");
+      setFormName(`Campanha — ${titleSuffix}`);
+      setFormDesc(trimmed);
+      setFormTaskDesc(`Analisar escopo e requisitos de: ${trimmed}`);
+      toast.info("Sugestão local estruturada preenchida no formulário.");
     } finally {
       setAiPlanning(false);
     }

@@ -1,6 +1,7 @@
 import { handleCors, jsonResponse, errorResponse, notFoundOrForbiddenResponse } from "../_shared/cors.ts";
 import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 import { isValidUuid, isValidGitHubSegment, isValidGitHubPath } from "../_shared/url-safety.ts";
+import { utf8ToBase64 } from "../_shared/text-encoding.ts";
 
 const GITHUB_API = "https://api.github.com";
 
@@ -163,14 +164,14 @@ Deno.serve(async (req) => {
 
       case "commit_file": {
         const { path, content, message, branch, sha: fileSha } = params;
-        if (!path || !content || !message) throw new Error("path, content, message required");
+        if (!path || typeof content !== "string" || !message) throw new Error("path, content, message required");
         if (!isValidGitHubPath(path)) {
           return errorResponse("Invalid repository-relative path", 400, req);
         }
         const encodedPath = path.trim().split("/").map(encodeURIComponent).join("/");
         const commitBody: any = {
           message,
-          content: btoa(content),
+          content: utf8ToBase64(content),
           branch: branch || resolvedDefaultBranch || "main",
         };
         if (fileSha) commitBody.sha = fileSha;

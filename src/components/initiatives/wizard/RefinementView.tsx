@@ -18,11 +18,21 @@ interface Props {
   brief: InitiativeBrief;
   onChange: (updates: Partial<InitiativeBrief>) => void;
   onSubmit: () => void;
+  onSkipSimulation?: () => void;
   onBack: () => void;
   isPending: boolean;
+  isSubmitting?: boolean;
 }
 
-export function RefinementView({ brief, onChange, onSubmit, onBack, isPending }: Props) {
+export function RefinementView({
+  brief,
+  onChange,
+  onSubmit,
+  onSkipSimulation,
+  onBack,
+  isPending,
+  isSubmitting = false,
+}: Props) {
   const toggleIntegration = (value: string) => {
     const next = brief.integrations.includes(value)
       ? brief.integrations.filter((v) => v !== value)
@@ -117,12 +127,29 @@ export function RefinementView({ brief, onChange, onSubmit, onBack, isPending }:
       </div>
 
       {/* Actions */}
-      <div className="flex items-center gap-2 pt-2">
-        <Button variant="ghost" size="sm" onClick={onBack} className="gap-1.5">
+      <div className="flex flex-wrap items-center gap-2 pt-2">
+        <Button variant="ghost" size="sm" onClick={onBack} disabled={isPending || isSubmitting} className="gap-1.5">
           <ArrowLeft className="h-3.5 w-3.5" /> Back
         </Button>
-        <Button size="sm" onClick={onSubmit} disabled={isPending} className="flex-1 gap-1.5">
-          <Rocket className="h-3.5 w-3.5" /> Start Initiative Pipeline
+        {onSkipSimulation && (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={onSkipSimulation}
+            disabled={isPending || isSubmitting || !brief.name.trim()}
+            className="gap-1.5"
+          >
+            {isSubmitting ? "Criando..." : "Criar direto (sem simulação)"}
+          </Button>
+        )}
+        <Button
+          size="sm"
+          onClick={onSubmit}
+          disabled={isPending || isSubmitting || !brief.name.trim()}
+          className="flex-1 gap-1.5"
+        >
+          <Rocket className="h-3.5 w-3.5" /> {isPending ? "Simulando..." : "Simular & Iniciar"}
         </Button>
       </div>
     </div>

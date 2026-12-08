@@ -25,7 +25,7 @@ import { allocateContextBudget, getDefaultBudgetProfile, computeAdaptiveBudget, 
 
 function categorizeError(e: unknown): string {
   const msg = e instanceof Error ? e.message.toLowerCase() : "";
-  if (msg.includes("timeout") || msg.includes("timed out")) return "timeout";
+  if (msg.includes("timeout") || msg.includes("timed out") || msg.includes("abort")) return "timeout";
   if (msg.includes("rate limit") || msg.includes("429") || msg.includes("too many")) return "rate_limit";
   if (msg.includes("401") || msg.includes("403") || msg.includes("auth")) return "auth";
   if (msg.includes("syntax") || msg.includes("parse")) return "syntax";
@@ -78,21 +78,28 @@ Deno.serve(async (req) => {
   const cors = handleCors(req);
   if (cors) return cors;
 
-  // ── Wall-clock timeout guard: gracefully handle runtime shutdown ──
+  // ── Wall-clock timeout guard: actively abort in-flight AI calls before runtime shutdown ──
   const WALL_CLOCK_LIMIT_MS = 50_000; // 50s safety margin (runtime kills at ~60s)
   let wallClockExceeded = false;
-  const wallClockTimer = setTimeout(() => { wallClockExceeded = true; }, WALL_CLOCK_LIMIT_MS);
+  const wallClockController = new AbortController();
+  const wallClockTimer = setTimeout(() => {
+    wallClockExceeded = true;
+    wallClockController.abort(new Error("Worker wall-clock timeout (50s)"));
+  }, WALL_CLOCK_LIMIT_MS);
+
+  // Declared before try so catch can safely access without ReferenceError
+  let payload: WorkerPayload | undefined;
+  let jobId: string | null = null;
 
   try {
     // Workers are invoked internally by the orchestrator — strictly require service_role
     const auth = requireServiceRole(req);
     if (auth instanceof Response) {
-      clearTimeout(wallClockTimer);
       return auth;
     }
     const { serviceClient } = auth;
 
-    const payload: WorkerPayload = await req.json();
+    payload = await req.json() as WorkerPayload;
     const apiKey = Deno.env.get("LOVABLE_API_KEY") || "";
 
     const ctx: PipelineContext = {
@@ -103,7 +110,7 @@ Deno.serve(async (req) => {
     };
 
     // Fire job creation and subtask status update in parallel
-    const [jobId] = await Promise.all([
+    const [createdJobId] = await Promise.all([
       createJob(ctx, "execution_worker", {
         subtask_id: payload.subtaskId,
         file_path: payload.filePath,
@@ -120,6 +127,7 @@ Deno.serve(async (req) => {
         executed_by_agent_id: payload.developer?.id || null,
       }).eq("id", payload.subtaskId),
     ]);
+    jobId = createdJobId;
 
     const effectiveCodeArch = payload.codeArchitect || { id: "", name: "CodeArchitect", role: "code_architect" };
     const effectiveDev = payload.developer || { id: "", name: "Developer", role: "developer" };
@@ -221,7 +229,7 @@ ${budgetResult.assembledContext}`;
       contextLength: (contextStr || "").length + (baseContext || "").length,
       waveNum: payload.waveNum,
       codeContent: "", // pre-generation: no code yet, signals computed post-generation for audit
-      retryCount: 0,   // wire from payload when available
+      retryCount: payload.retryAttempt || 0,
       explicitOverride: payload.useConsolidatedWorker,
     });
 
@@ -287,7 +295,7 @@ Antes do Developer implementar, você define:
 Seja técnico e preciso. Foque em ESPECIFICAÇÃO, não implementação.
 ${guardrailsBlock}`,
         baseContext,
-        false, 3, false, "execution", undefined, undefined, execSkipEfficiency,
+        false, 3, false, "execution", undefined, undefined, execSkipEfficiency, wallClockController.signal,
       );
       totalTokens += codeArchResult.tokens;
       totalCost += codeArchResult.costUsd;
@@ -320,7 +328,7 @@ REGRAS:
 - Use componentes de @/components/ui/* + Tailwind para frontend
 ${guardrailsBlock}`,
         `${baseContext}\n\n## Especificação do Code Architect:\n${codeArchResult.content}`,
-        false, 3, false, "execution", undefined, undefined, execSkipEfficiency,
+        false, 3, false, "execution", undefined, undefined, execSkipEfficiency, wallClockController.signal,
       );
       codeContent = devResult.content.replace(/^```[\w]*\n?/, "").replace(/\n?```\s*$/, "").trim();
       totalTokens += devResult.tokens;
@@ -357,8 +365,14 @@ ${guardrailsBlock}`,
         return jsonResponse({ success: true, filePath: payload.filePath, tokens: totalTokens, costUsd: totalCost, timeout_saved: true }, 200, req);
       }
 
-      const integrationResult = await callAI(apiKey,
-        `Você é o Integration Agent "${effectiveIntegration.name}" no AxionOS.
+      const MAX_INTEGRATION_CHARS = 24_000;
+      const preIntegrationCode = codeContent;
+
+      if (codeContent.length <= MAX_INTEGRATION_CHARS) {
+        let integrationResult: Awaited<ReturnType<typeof callAI>> | null = null;
+        try {
+          integrationResult = await callAI(apiKey,
+            `Você é o Integration Agent "${effectiveIntegration.name}" no AxionOS.
 Sua função é verificar e corrigir problemas de integração no código gerado:
 
 1. IMPORTS: Todos os imports existem e apontam para arquivos corretos?
@@ -376,40 +390,92 @@ Se encontrar problemas, retorne o código CORRIGIDO completo.
 Se tudo estiver correto, retorne o código original sem alterações.
 
 REGRA: Retorne APENAS o conteúdo do arquivo, sem markdown, sem \`\`\`, sem explicações.`,
-        `## Arquivo: ${payload.filePath}
+            `## Arquivo: ${payload.filePath}
 ## Especificação do Code Architect:\n${codeArchResult.content.slice(0, 2000)}
 
-## Código do Developer:\n${codeContent.slice(0, 8000)}
+## Código do Developer:\n${codeContent}
 
 ## Arquivos do projeto (SOMENTE estes existem — não importe de outros):\n${manifestFileList}
 
 ## Arquivos já gerados (para verificar imports):\n${contextStr || "(nenhum)"}
 
 Verifique integração e retorne o código final (corrigido se necessário).`,
-        false, 3, false, "execution", undefined, undefined, execSkipEfficiency,
-      );
-      totalTokens += integrationResult.tokens;
-      totalCost += integrationResult.costUsd;
+            false, 3, false, "execution", undefined, undefined, execSkipEfficiency, wallClockController.signal,
+          );
+        } catch (intErr) {
+          if (wallClockExceeded && codeContent.length > 0) {
+            console.warn(`[worker] Integration Agent aborted by wall-clock timeout for ${payload.filePath}; keeping Developer output`);
+          } else {
+            throw intErr;
+          }
+        }
 
-      const integrationCode = integrationResult.content.replace(/^```[\w]*\n?/, "").replace(/\n?```\s*$/, "").trim();
-      let integrationModified = false;
-      const preIntegrationCode = codeContent;
-      if (integrationCode.length > 20 && !integrationCode.startsWith("{\"")) {
-        integrationModified = integrationCode !== codeContent;
-        codeContent = integrationCode;
+        if (integrationResult) {
+          totalTokens += integrationResult.tokens;
+          totalCost += integrationResult.costUsd;
+
+          const integrationCode = integrationResult.content.replace(/^```[\w]*\n?/, "").replace(/\n?```\s*$/, "").trim();
+          let integrationModified = false;
+          const isTruncated = codeContent.length > 500 && integrationCode.length < codeContent.length * 0.4;
+          if (isTruncated) {
+            console.warn(`[worker] Rejected truncated Integration Agent output for ${payload.filePath} (${integrationCode.length}/${codeContent.length} chars)`);
+            pipelineLog(ctx, "integration_output_truncated_rejected",
+              `Integration Agent output rejected for ${payload.filePath}: truncated (${integrationCode.length}/${codeContent.length} chars)`,
+              { file: payload.filePath, original_length: codeContent.length, returned_length: integrationCode.length },
+            ).catch(() => {});
+          } else if (integrationCode.length > 20 && !integrationCode.startsWith("{\"")) {
+            integrationModified = integrationCode !== codeContent;
+            codeContent = integrationCode;
+          }
+
+          recordAgentMessage(ctx, {
+            storyId: payload.storyId, subtaskId: payload.subtaskId,
+            fromAgent: effectiveIntegration, toAgent: effectiveDev,
+            content: integrationResult.content, messageType: "review",
+            iteration: 1, tokens: integrationResult.tokens, model: integrationResult.model, stage: "execution",
+          }).catch(() => {});
+
+          workerMetrics = buildStandardPathMetrics(
+            codeArchResult, devResult, integrationResult,
+            preIntegrationCode, codeContent, integrationModified, workerStartedAt,
+          );
+        } else {
+          workerMetrics = {
+            path: "standard_3call",
+            totalAiLatencyMs: codeArchResult.durationMs + devResult.durationMs,
+            callLatencies: [
+              { role: "code_architect", durationMs: codeArchResult.durationMs, tokens: codeArchResult.tokens },
+              { role: "developer", durationMs: devResult.durationMs, tokens: devResult.tokens },
+            ],
+            totalTokens: codeArchResult.tokens + devResult.tokens,
+            totalCostUsd: codeArchResult.costUsd + devResult.costUsd,
+            integrationModified: false,
+            integrationSeverity: "none",
+            integrationEditRatio: 0,
+            outputLengthChars: codeContent.length,
+            startedAt: workerStartedAt,
+            completedAt: new Date().toISOString(),
+          };
+        }
+      } else {
+        console.warn(`[worker] Skipping Integration Agent for ${payload.filePath}: code length ${codeContent.length} > ${MAX_INTEGRATION_CHARS} chars`);
+        workerMetrics = {
+          path: "standard_3call",
+          totalAiLatencyMs: codeArchResult.durationMs + devResult.durationMs,
+          callLatencies: [
+            { role: "code_architect", durationMs: codeArchResult.durationMs, tokens: codeArchResult.tokens },
+            { role: "developer", durationMs: devResult.durationMs, tokens: devResult.tokens },
+          ],
+          totalTokens: codeArchResult.tokens + devResult.tokens,
+          totalCostUsd: codeArchResult.costUsd + devResult.costUsd,
+          integrationModified: false,
+          integrationSeverity: "none",
+          integrationEditRatio: 0,
+          outputLengthChars: codeContent.length,
+          startedAt: workerStartedAt,
+          completedAt: new Date().toISOString(),
+        };
       }
-
-      recordAgentMessage(ctx, {
-        storyId: payload.storyId, subtaskId: payload.subtaskId,
-        fromAgent: effectiveIntegration, toAgent: effectiveDev,
-        content: integrationResult.content, messageType: "review",
-        iteration: 1, tokens: integrationResult.tokens, model: integrationResult.model, stage: "execution",
-      }).catch(() => {});
-
-      workerMetrics = buildStandardPathMetrics(
-        codeArchResult, devResult, integrationResult,
-        preIntegrationCode, codeContent, integrationModified, workerStartedAt,
-      );
     }
 
     // ── Sprint 210: Import Validation Build Gate ──
@@ -505,7 +571,7 @@ Verifique integração e retorne o código final (corrigido se necessário).`,
       output_size: workerMetrics.outputLengthChars,
       fast_path_reason: fastPathEval.reason,
       risk_tier: fastPathEval.riskTier,
-      retry_count: 0,
+      retry_count: payload.retryAttempt || 0,
     };
 
     const policyRecord: FastPathPolicyRecord = {
@@ -527,7 +593,7 @@ Verifique integração e retorne o código final (corrigido se necessário).`,
       contextLength: contextLength,
       waveNum: payload.waveNum,
       codeContent: codeContent,
-      retryCount: 0,
+      retryCount: payload.retryAttempt || 0,
       explicitOverride: payload.useConsolidatedWorker,
     });
     const riskAssessment = postGenClassification.risk_assessment;
@@ -667,28 +733,26 @@ Verifique integração e retorne o código final (corrigido se necessário).`,
         file_path: payload.filePath,
         file_type: payload.fileType || null,
         wave_number: payload.waveNum,
-        execution_path: workerMetrics.path || "safe_3call",
-        risk_tier: workerMetrics.riskTier || "medium",
+        execution_path: executionMetrics.path || workerMetrics.path || "safe_3call",
+        risk_tier: executionMetrics.risk_tier || "medium",
         latency_ms: workerMetrics.totalAiLatencyMs || 0,
-        ai_calls: workerMetrics.aiCalls || 0,
+        ai_calls: executionMetrics.ai_calls ?? workerMetrics.callLatencies.length,
         tokens_used: totalTokens,
         cost_usd: totalCost,
         integration_severity: workerMetrics.integrationSeverity || "none",
         integration_edit_ratio: workerMetrics.integrationEditRatio || 0,
         output_size: codeContent.length,
         retry_count: payload.retryAttempt || 0,
-        validation_passed: true,
-        syntax_valid: true,
-        import_resolution_ok: true,
-        fast_path_reason: workerMetrics.fastPathReason || "",
+        validation_passed: policyRecord.validation_passed,
+        syntax_valid: validationSignals.syntax_valid,
+        import_resolution_ok: validationSignals.import_resolution_ok,
+        fast_path_reason: executionMetrics.fast_path_reason || "",
         succeeded: true,
         trace_id: payload.traceId || null,
         attempt_id: payload.attemptId || null,
         duration_ms: workerMetrics.totalAiLatencyMs || 0,
       });
     } catch (_) { /* non-blocking */ }
-
-    clearTimeout(wallClockTimer);
 
     return jsonResponse({
       success: true,
@@ -703,50 +767,65 @@ Verifique integração e retorne o código final (corrigido se necessário).`,
     }, 200, req);
 
   } catch (e) {
-    clearTimeout(wallClockTimer);
     console.error("Worker error:", e);
 
-    // Graceful cleanup: reset subtask to pending so orchestrator can retry
-    try {
-      const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-      const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-      const cleanupClient = createClient(supabaseUrl, serviceKey);
-      await cleanupClient.from("story_subtasks").update({
-        status: "pending", executed_by_agent_id: null,
-      }).eq("id", payload.subtaskId).eq("status", "in_progress");
-    } catch (_) { /* best-effort cleanup */ }
+    const supabaseUrl = Deno.env.get("SUPABASE_URL");
+    const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
 
-    // Sprint 208: Record failure metrics
-    try {
-      const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-      const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-      const failClient = createClient(supabaseUrl, serviceKey);
-      await failClient.from("pipeline_execution_metrics").insert({
-        organization_id: payload.organizationId,
-        initiative_id: payload.initiativeId || null,
-        subtask_id: payload.subtaskId || null,
-        file_path: payload.filePath || "",
-        file_type: payload.fileType || null,
-        wave_number: payload.waveNum || 0,
-        execution_path: "safe_3call",
-        risk_tier: "high",
-        latency_ms: 0,
-        ai_calls: 0,
-        tokens_used: 0,
-        cost_usd: 0,
-        output_size: 0,
-        retry_count: payload.retryAttempt || 0,
-        succeeded: false,
-        error_message: e instanceof Error ? e.message.slice(0, 500) : "Unknown error",
-        error_category: categorizeError(e),
-        trace_id: payload.traceId || null,
-        attempt_id: payload.attemptId || null,
-      });
-    } catch (_) { /* non-blocking */ }
+    if (payload && supabaseUrl && serviceKey) {
+      const cleanupClient = createClient(supabaseUrl, serviceKey);
+
+      // Graceful cleanup: reset subtask to pending so orchestrator can retry + fail worker job
+      try {
+        await Promise.all([
+          payload.subtaskId
+            ? cleanupClient.from("story_subtasks").update({
+                status: "pending", executed_by_agent_id: null,
+              }).eq("id", payload.subtaskId).eq("status", "in_progress")
+            : Promise.resolve(),
+          jobId
+            ? cleanupClient.from("initiative_jobs").update({
+                status: "failed",
+                error: e instanceof Error ? e.message.slice(0, 500) : "Unknown worker error",
+                completed_at: new Date().toISOString(),
+              }).eq("id", jobId).eq("status", "running")
+            : Promise.resolve(),
+        ]);
+      } catch (_) { /* best-effort cleanup */ }
+
+      // Sprint 208: Record failure metrics
+      try {
+        if (payload.organizationId) {
+          await cleanupClient.from("pipeline_execution_metrics").insert({
+            organization_id: payload.organizationId,
+            initiative_id: payload.initiativeId || null,
+            subtask_id: payload.subtaskId || null,
+            file_path: payload.filePath || "",
+            file_type: payload.fileType || null,
+            wave_number: payload.waveNum || 0,
+            execution_path: "safe_3call",
+            risk_tier: "high",
+            latency_ms: 0,
+            ai_calls: 0,
+            tokens_used: 0,
+            cost_usd: 0,
+            output_size: 0,
+            retry_count: payload.retryAttempt || 0,
+            succeeded: false,
+            error_message: e instanceof Error ? e.message.slice(0, 500) : "Unknown error",
+            error_category: categorizeError(e),
+            trace_id: payload.traceId || null,
+            attempt_id: payload.attemptId || null,
+          });
+        }
+      } catch (_) { /* non-blocking */ }
+    }
 
     return jsonResponse({
       success: false,
       error: e instanceof Error ? e.message : "Unknown worker error",
     }, 500, req);
+  } finally {
+    clearTimeout(wallClockTimer);
   }
 });

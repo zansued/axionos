@@ -1,98 +1,111 @@
 /**
- * Embedding helpers for Project Brain nodes
+ * Embedding helpers for Project Brain nodes and Semantic Cache.
  *
- * Uses Lovable AI Gateway to generate text embeddings for semantic search.
- * Embeddings are stored in the `embedding` column (vector(768)) of project_brain_nodes.
+ * Uses OpenAI `/v1/embeddings` (`text-embedding-3-small`, 768 dimensions) when
+ * `OPENAI_API_KEY` is configured, and falls back immediately to deterministic
+ * local `hashEmbedding` when absent or if the API call fails.
+ * Embeddings are stored in `vector(768)` columns.
  */
 
 import type { PipelineContext } from "./pipeline-helpers.ts";
 
-const EMBEDDING_MODEL = "deepseek-chat";
+const OPENAI_EMBEDDINGS_URL = "https://api.openai.com/v1/embeddings";
+const EMBEDDING_MODEL = "text-embedding-3-small";
 const EMBEDDING_DIMENSION = 768;
+const EMBEDDING_TIMEOUT_MS = 15_000;
+const MAX_INPUT_CHARS = 8000;
 
 /**
- * Generate an embedding for a text using the AI gateway.
- * Falls back to a simple TF-IDF-like approach if the AI call fails.
+ * Deterministic local hash-based embedding fallback (L2-normalized).
  */
-export async function generateEmbedding(
-  apiKey: string,
-  text: string,
-): Promise<{ embedding: number[]; model: string }> {
-  // Use the Lovable AI gateway to get embeddings via a prompt trick:
-  // Ask the model to produce a numeric representation
-  const url = "https://api.lovable.dev/v1/chat/completions";
+export function hashEmbedding(text: string, dim = EMBEDDING_DIMENSION): number[] {
+  const embedding = new Array<number>(dim).fill(0);
+  const words = text.toLowerCase().split(/\W+/).filter((w) => w.length > 2);
 
-  try {
-    const response = await fetch(url, {
-      method: "POST",
-      headers: {
-        "Authorization": `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: EMBEDDING_MODEL,
-        messages: [
-          {
-            role: "system",
-            content: `You are an embedding encoder. Given code/text, output ONLY a JSON array of exactly ${EMBEDDING_DIMENSION} float numbers between -1 and 1 that represent the semantic meaning. No other text. Focus on: purpose, dependencies, data types, APIs used, component relationships.`,
-          },
-          {
-            role: "user",
-            content: text.slice(0, 4000),
-          },
-        ],
-        temperature: 0,
-        max_tokens: 8000,
-      }),
-    });
-
-    if (response.ok) {
-      const data = await response.json();
-      const content = data.choices?.[0]?.message?.content || "";
-      
-      // Try to parse the embedding array
-      const match = content.match(/\[[\s\S]*\]/);
-      if (match) {
-        const parsed = JSON.parse(match[0]);
-        if (Array.isArray(parsed) && parsed.length === EMBEDDING_DIMENSION) {
-          // Normalize
-          const norm = Math.sqrt(parsed.reduce((s: number, v: number) => s + v * v, 0)) || 1;
-          const normalized = parsed.map((v: number) => v / norm);
-          return { embedding: normalized, model: EMBEDDING_MODEL };
-        }
-      }
-    }
-  } catch (e) {
-    console.warn("[embeddings] AI embedding failed, using fallback:", e);
-  }
-
-  // Fallback: deterministic hash-based embedding
-  return { embedding: hashEmbedding(text), model: "hash-fallback" };
-}
-
-/**
- * Deterministic hash-based embedding fallback.
- * Not great for semantic search but better than nothing.
- */
-function hashEmbedding(text: string): number[] {
-  const embedding = new Array(EMBEDDING_DIMENSION).fill(0);
-  const words = text.toLowerCase().split(/\W+/).filter(w => w.length > 2);
-  
   for (const word of words) {
     let hash = 0;
     for (let i = 0; i < word.length; i++) {
       hash = ((hash << 5) - hash + word.charCodeAt(i)) & 0xffffffff;
     }
-    // Distribute across dimensions
-    for (let d = 0; d < EMBEDDING_DIMENSION; d++) {
-      const idx = ((hash >>> 0) + d * 31) % EMBEDDING_DIMENSION;
+    for (let d = 0; d < dim; d++) {
+      const idx = ((hash >>> 0) + d * 31) % dim;
       embedding[idx] += Math.sin(hash + d) * 0.1;
     }
   }
 
-  // Normalize
-  const norm = Math.sqrt(embedding.reduce((s: number, v: number) => s + v * v, 0)) || 1;
-  return embedding.map((v: number) => v / norm);
+  const norm = Math.sqrt(embedding.reduce((s, v) => s + v * v, 0)) || 1;
+  return embedding.map((v) => v / norm);
+}
+
+async function generateEmbeddingWithMeta(
+  text: string,
+): Promise<{ embedding: number[]; model: string }> {
+  const openaiKey = Deno.env.get("OPENAI_API_KEY")?.trim();
+  if (!openaiKey) {
+    return { embedding: hashEmbedding(text, EMBEDDING_DIMENSION), model: "hash-fallback" };
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => {
+    controller.abort(new DOMException(`Embedding request timed out after ${EMBEDDING_TIMEOUT_MS}ms`, "TimeoutError"));
+  }, EMBEDDING_TIMEOUT_MS);
+
+  try {
+    const response = await fetch(OPENAI_EMBEDDINGS_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${openaiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: EMBEDDING_MODEL,
+        input: text.slice(0, MAX_INPUT_CHARS),
+        dimensions: EMBEDDING_DIMENSION,
+      }),
+      signal: controller.signal,
+    });
+
+    if (!response.ok) {
+      const errSnippet = (await response.text().catch(() => "")).slice(0, 200);
+      console.warn(`[embeddings] OpenAI embeddings returned ${response.status}: ${errSnippet}`);
+      return { embedding: hashEmbedding(text, EMBEDDING_DIMENSION), model: "hash-fallback" };
+    }
+
+    const data = await response.json();
+    const vec = data?.data?.[0]?.embedding;
+    if (
+      Array.isArray(vec) &&
+      vec.length === EMBEDDING_DIMENSION &&
+      vec.every((v: unknown) => typeof v === "number" && Number.isFinite(v))
+    ) {
+      const norm = Math.sqrt(vec.reduce((s: number, v: number) => s + v * v, 0)) || 1;
+      return {
+        embedding: vec.map((v: number) => v / norm),
+        model: EMBEDDING_MODEL,
+      };
+    }
+
+    console.warn("[embeddings] Unexpected embedding payload shape, falling back to hashEmbedding");
+  } catch (e) {
+    console.warn("[embeddings] OpenAI embedding failed, using hashEmbedding fallback:", e);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+
+  return { embedding: hashEmbedding(text, EMBEDDING_DIMENSION), model: "hash-fallback" };
+}
+
+/**
+ * Generate a 768-dimensional normalized embedding vector for `text`.
+ * Uses OpenAI `text-embedding-3-small` when `OPENAI_API_KEY` is configured,
+ * otherwise falls back immediately to deterministic `hashEmbedding`.
+ */
+export async function generateEmbedding(
+  text: string,
+  _apiKey?: string,
+): Promise<number[]> {
+  const { embedding } = await generateEmbeddingWithMeta(text);
+  return embedding;
 }
 
 /**
@@ -102,13 +115,13 @@ export async function embedBrainNode(
   ctx: PipelineContext,
   nodeId: string,
   text: string,
-  apiKey: string,
+  _apiKey?: string,
 ): Promise<void> {
-  const { embedding, model } = await generateEmbedding(apiKey, text);
-  
+  const { embedding, model } = await generateEmbeddingWithMeta(text);
+
   // Format as pgvector string: [0.1,0.2,...]
   const vectorStr = `[${embedding.join(",")}]`;
-  
+
   await ctx.serviceClient
     .from("project_brain_nodes")
     .update({
@@ -124,7 +137,7 @@ export async function embedBrainNode(
  */
 export async function batchEmbedNodes(
   ctx: PipelineContext,
-  apiKey: string,
+  apiKey = "",
   limit = 30,
 ): Promise<{ embedded: number; failed: number }> {
   const { data: nodes } = await ctx.serviceClient
@@ -147,7 +160,7 @@ export async function batchEmbedNodes(
         if (meta.description) parts.push(`Description: ${meta.description}`);
         if (meta.exports) parts.push(`Exports: ${JSON.stringify(meta.exports)}`);
       }
-      
+
       await embedBrainNode(ctx, node.id, parts.join("\n"), apiKey);
       embedded++;
     } catch (e) {
@@ -165,7 +178,7 @@ export async function batchEmbedNodes(
 export async function semanticSearch(
   ctx: PipelineContext,
   queryText: string,
-  apiKey: string,
+  apiKey = "",
   threshold = 0.4,
   limit = 10,
 ): Promise<Array<{
@@ -175,7 +188,7 @@ export async function semanticSearch(
   node_type: string;
   similarity: number;
 }>> {
-  const { embedding } = await generateEmbedding(apiKey, queryText);
+  const embedding = await generateEmbedding(queryText, apiKey);
   const vectorStr = `[${embedding.join(",")}]`;
 
   const { data, error } = await ctx.serviceClient

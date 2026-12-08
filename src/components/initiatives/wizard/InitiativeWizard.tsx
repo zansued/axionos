@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Plus } from "lucide-react";
@@ -9,6 +9,7 @@ import { SimulationView, SimulationLoading } from "./SimulationView";
 import type { SimulationReport } from "./SimulationView";
 import type { InitiativeBrief, AIBlueprint } from "./types";
 import { supabase } from "@/integrations/supabase/client";
+import { useOrg } from "@/contexts/OrgContext";
 import { useToast } from "@/hooks/use-toast";
 
 type WizardPhase = "quick-start" | "analyzing" | "review" | "refine" | "simulating" | "simulation-result";
@@ -27,20 +28,40 @@ const INITIAL_BRIEF: InitiativeBrief = {
 };
 
 interface Props {
-  onSubmit: (brief: InitiativeBrief) => void;
+  onSubmit: (brief: InitiativeBrief) => Promise<unknown> | void;
   isPending: boolean;
+  initialIdea?: string;
+  initialOpen?: boolean;
+  onInitialConsumed?: () => void;
 }
 
-export function InitiativeWizard({ onSubmit, isPending }: Props) {
+export function InitiativeWizard({
+  onSubmit,
+  isPending,
+  initialIdea,
+  initialOpen = false,
+  onInitialConsumed,
+}: Props) {
+  const { currentOrg } = useOrg();
   const [open, setOpen] = useState(false);
   const [phase, setPhase] = useState<WizardPhase>("quick-start");
   const [brief, setBrief] = useState<InitiativeBrief>({ ...INITIAL_BRIEF });
   const [blueprint, setBlueprint] = useState<AIBlueprint | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
+  const [analysisFailed, setAnalysisFailed] = useState(false);
+  const [seedIdea, setSeedIdea] = useState("");
   const [simulating, setSimulating] = useState(false);
   const [simulationReport, setSimulationReport] = useState<SimulationReport | null>(null);
   const [analysisMeta, setAnalysisMeta] = useState<{ cost_usd?: number; duration_ms?: number }>({});
   const { toast } = useToast();
+
+  useEffect(() => {
+    if (initialOpen && initialIdea?.trim()) {
+      setSeedIdea(initialIdea.trim());
+      setOpen(true);
+      onInitialConsumed?.();
+    }
+  }, [initialOpen, initialIdea, onInitialConsumed]);
 
   const reset = () => {
     setBrief({ ...INITIAL_BRIEF });
@@ -48,10 +69,31 @@ export function InitiativeWizard({ onSubmit, isPending }: Props) {
     setSimulationReport(null);
     setPhase("quick-start");
     setAnalyzing(false);
+    setAnalysisFailed(false);
+    setSeedIdea("");
     setSimulating(false);
   };
 
+  const handleManualCreate = (ideaText: string, depth?: string) => {
+    const clean = ideaText.trim();
+    if (!clean) return;
+    const firstLine = clean.split(/\r?\n/)[0].trim();
+    const suggestedName =
+      firstLine.length > 60 ? `${firstLine.slice(0, 60).trim()}…` : firstLine;
+    setBlueprint(null);
+    setBrief({
+      ...INITIAL_BRIEF,
+      name: suggestedName || "Nova Iniciativa",
+      description: clean,
+      product_type: "saas",
+      generation_depth: (depth as InitiativeBrief["generation_depth"]) || "full_pipeline",
+    });
+    setPhase("refine");
+  };
+
   const handleAnalyze = async (idea: string, referenceUrl?: string, competitor?: string, additionalContext?: string, depth?: string) => {
+    setSeedIdea(idea);
+    setAnalysisFailed(false);
     setAnalyzing(true);
     setPhase("analyzing");
 
@@ -86,7 +128,12 @@ export function InitiativeWizard({ onSubmit, isPending }: Props) {
       setPhase("review");
     } catch (e: any) {
       console.error("Blueprint generation failed:", e);
-      toast({ variant: "destructive", title: "Analysis failed", description: e?.message || "Please try again." });
+      setAnalysisFailed(true);
+      toast({
+        variant: "destructive",
+        title: "Análise de IA indisponível",
+        description: `${e?.message || "Tente novamente."} Você pode continuar criando manualmente.`,
+      });
       setPhase("quick-start");
     } finally {
       setAnalyzing(false);
@@ -108,6 +155,7 @@ export function InitiativeWizard({ onSubmit, isPending }: Props) {
       const { data, error } = await supabase.functions.invoke("initiative-simulation-engine", {
         body: {
           initiative_id: "preview", // placeholder — not persisted yet
+          ...(currentOrg?.id ? { organization_id: currentOrg.id } : {}),
           initiative_brief: initiativeBrief,
         },
       });
@@ -127,16 +175,21 @@ export function InitiativeWizard({ onSubmit, isPending }: Props) {
     }
   };
 
-  const handleSubmit = () => {
+  const handleSubmit = async () => {
     const enrichedBrief: InitiativeBrief = {
       ...brief,
       _initiative_brief: buildInitiativeBrief(brief),
       _blueprint: blueprint,
       _simulation_report: simulationReport || undefined,
     };
-    onSubmit(enrichedBrief);
-    reset();
-    setOpen(false);
+    try {
+      await onSubmit(enrichedBrief);
+      // Only clear draft and close modal after creation succeeds
+      reset();
+      setOpen(false);
+    } catch {
+      // Preserve draft & keep dialog open; parent mutation displays error toast
+    }
   };
 
   const handleOpenChange = (v: boolean) => {
@@ -179,7 +232,13 @@ export function InitiativeWizard({ onSubmit, isPending }: Props) {
 
         <div className="flex-1 overflow-y-auto px-6 py-4 min-h-0">
           {(phase === "quick-start" || phase === "analyzing") && (
-            <QuickStartView onAnalyze={handleAnalyze} isAnalyzing={analyzing} />
+            <QuickStartView
+              onAnalyze={handleAnalyze}
+              onManualCreate={handleManualCreate}
+              initialIdea={seedIdea}
+              analysisFailed={analysisFailed}
+              isAnalyzing={analyzing}
+            />
           )}
           {phase === "review" && blueprint && (
             <BlueprintReview
@@ -196,8 +255,10 @@ export function InitiativeWizard({ onSubmit, isPending }: Props) {
               brief={brief}
               onChange={(updates) => setBrief((prev) => ({ ...prev, ...updates }))}
               onSubmit={handleRunSimulation}
-              onBack={() => setPhase("review")}
+              onSkipSimulation={handleSubmit}
+              onBack={() => setPhase(blueprint ? "review" : "quick-start")}
               isPending={simulating}
+              isSubmitting={isPending}
             />
           )}
           {phase === "simulating" && (

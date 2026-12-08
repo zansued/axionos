@@ -53,8 +53,28 @@ const WORKER_STAGES = new Set([
   "execution_worker",
 ]);
 
+const PAGE_SIZE = 1000;
+
 function getStaleThreshold(stage: string): number {
   return STALE_THRESHOLDS[stage] ?? STALE_THRESHOLDS._default;
+}
+
+async function fetchAllPages<T>(
+  queryPage: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>,
+  label: string,
+): Promise<T[]> {
+  const rows: T[] = [];
+  for (let from = 0; ; from += PAGE_SIZE) {
+    const { data, error } = await queryPage(from, from + PAGE_SIZE - 1);
+    if (error) {
+      console.error(`[usage-limit-enforcer] ${label} page failed (from=${from}):`, error.message);
+      break;
+    }
+    if (!data || data.length === 0) break;
+    rows.push(...data);
+    if (data.length < PAGE_SIZE) break;
+  }
+  return rows;
 }
 
 export async function enforceUsageLimits(
@@ -95,30 +115,42 @@ export async function enforceUsageLimits(
     max_parallel_runs: plan.max_parallel_runs,
   };
 
-  // Get current month usage
-  const monthStart = new Date();
-  monthStart.setDate(1);
-  monthStart.setHours(0, 0, 0, 0);
+  // Get current UTC month usage
+  const nowDate = new Date();
+  const monthStart = new Date(Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), 1, 0, 0, 0, 0));
+  const monthStartIso = monthStart.toISOString();
 
-  // First get org initiative IDs for scoping job queries
-  const { data: orgInits } = await serviceClient
-    .from("initiatives")
-    .select("id")
-    .eq("organization_id", organizationId);
+  // First get org initiative IDs for scoping job queries (paginated past 1000-row ceiling)
+  const orgInits = await fetchAllPages<{ id: string }>(
+    (from, to) =>
+      serviceClient
+        .from("initiatives")
+        .select("id")
+        .eq("organization_id", organizationId)
+        .order("id", { ascending: true })
+        .range(from, to),
+    "initiatives",
+  );
 
-  const orgInitIds = (orgInits ?? []).map((i) => i.id);
+  const orgInitIds = orgInits.map((i) => i.id);
 
-  const [initCountRes, outputsRes] = await Promise.all([
+  const [initCountRes, allOutputs] = await Promise.all([
     serviceClient
       .from("initiatives")
       .select("id", { count: "exact", head: true })
       .eq("organization_id", organizationId)
-      .gte("created_at", monthStart.toISOString()),
-    serviceClient
-      .from("agent_outputs")
-      .select("tokens_used")
-      .eq("organization_id", organizationId)
-      .gte("created_at", monthStart.toISOString()),
+      .gte("created_at", monthStartIso),
+    fetchAllPages<{ id: string; tokens_used: number | null }>(
+      (from, to) =>
+        serviceClient
+          .from("agent_outputs")
+          .select("id, tokens_used")
+          .eq("organization_id", organizationId)
+          .gte("created_at", monthStartIso)
+          .order("id", { ascending: true })
+          .range(from, to),
+      "agent_outputs",
+    ),
   ]);
 
   let deploymentCount = 0;
@@ -210,7 +242,7 @@ export async function enforceUsageLimits(
 
   const current = {
     initiatives: initCountRes.count ?? 0,
-    tokens: (outputsRes.data ?? []).reduce((s, o) => s + (o.tokens_used ?? 0), 0),
+    tokens: allOutputs.reduce((s, o) => s + (o.tokens_used ?? 0), 0),
     deployments: deploymentCount,
     parallel_runs: masterSlotCount, // Only master jobs count against the parallel limit
     parallel_workers: workerSlotCount,
@@ -278,13 +310,39 @@ export async function enforceUsageLimits(
     const chunkSize = 100;
     for (let i = 0; i < orgInitIds.length; i += chunkSize) {
       const chunk = orgInitIds.slice(i, i + chunkSize);
-      const { data: costData } = await serviceClient
-        .from("initiative_jobs")
-        .select("cost_usd")
-        .in("initiative_id", chunk)
-        .gte("created_at", monthStart.toISOString());
+      const chunkJobs = await fetchAllPages<{
+        id: string;
+        initiative_id: string;
+        stage: string;
+        cost_usd: number | null;
+      }>(
+        (from, to) =>
+          serviceClient
+            .from("initiative_jobs")
+            .select("id, initiative_id, stage, cost_usd")
+            .in("initiative_id", chunk)
+            .gte("created_at", monthStartIso)
+            .order("id", { ascending: true })
+            .range(from, to),
+        "initiative_jobs_cost",
+      );
 
-      totalCost += (costData ?? []).reduce((s, j) => s + (Number(j.cost_usd) || 0), 0);
+      // Avoid ~2x double-counting: execution_orchestrator already aggregates completed
+      // execution_worker costs for the same initiative. Keep orphaned worker costs only
+      // when no orchestrator job recorded cost_usd > 0 for that initiative.
+      const initsWithOrchestratorCost = new Set<string>();
+      for (const j of chunkJobs) {
+        if (j.stage === "execution_orchestrator" && (Number(j.cost_usd) || 0) > 0 && j.initiative_id) {
+          initsWithOrchestratorCost.add(j.initiative_id);
+        }
+      }
+
+      for (const j of chunkJobs) {
+        if (j.stage === "execution_worker" && j.initiative_id && initsWithOrchestratorCost.has(j.initiative_id)) {
+          continue;
+        }
+        totalCost += Number(j.cost_usd) || 0;
+      }
     }
 
     if (totalCost >= orgLimits.monthly_budget_usd) {
