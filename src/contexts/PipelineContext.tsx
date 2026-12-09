@@ -50,6 +50,7 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
   const timersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const seenRepoAlertsRef = useRef<Map<string, string>>(new Map());
   const seenDeploySuccessRef = useRef<Set<string>>(new Set());
+  const seenStageStatusRef = useRef<Map<string, string>>(new Map());
 
   const updateRunning = useCallback(
     (updater: (prev: Record<string, string>) => Record<string, string>) => {
@@ -94,6 +95,7 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
       retryCountRef.current = {};
       seenRepoAlertsRef.current.clear();
       seenDeploySuccessRef.current.clear();
+      seenStageStatusRef.current.clear();
     }
   }, [user, clearAllTimers]);
 
@@ -135,6 +137,17 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
           const initiativeId = newRow.id as string;
           const progress = newRow.execution_progress;
           const oldProgress = oldRow?.execution_progress;
+
+          // Keep UI live as server-side pipeline-chain-worker advances stage_status
+          if (typeof newRow.stage_status === "string") {
+            const prevStageStatus = seenStageStatusRef.current.get(initiativeId);
+            if (prevStageStatus !== newRow.stage_status) {
+              seenStageStatusRef.current.set(initiativeId, newRow.stage_status);
+              queryClient.invalidateQueries({ queryKey: ["initiatives"] });
+              queryClient.invalidateQueries({ queryKey: ["initiative-jobs"] });
+              queryClient.invalidateQueries({ queryKey: ["squads"] });
+            }
+          }
 
           // Clear previous CI handled keys when initiative re-enters active execution/validation
           if (["in_progress", "validating", "repairing_build"].includes(newRow.stage_status)) {
@@ -354,6 +367,42 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
           void runStageInternal(initiativeId, nextStage, undefined, undefined, true);
         }, delayMs);
         timersRef.current.set(initiativeId, timer);
+      };
+
+      const enqueueOrScheduleNextStage = async (
+        nextStage: string,
+        delayMs: number
+      ): Promise<void> => {
+        try {
+          const { data, error } = await supabase.functions.invoke<{ queued?: boolean }>(
+            "pipeline-chain-worker",
+            {
+              body: {
+                action: "enqueue",
+                initiative_id: initiativeId,
+                next_stage: nextStage,
+              },
+            }
+          );
+          if (!error && data?.queued) {
+            queryClient.invalidateQueries({ queryKey: ["initiatives"] });
+            queryClient.invalidateQueries({ queryKey: ["initiative-jobs"] });
+            return;
+          }
+          console.warn(
+            `[PipelineContext] pipeline-chain-worker enqueue failed for "${nextStage}", falling back to client timer:`,
+            error?.message ?? "missing queued confirmation"
+          );
+        } catch (enqueueErr: unknown) {
+          const msg = enqueueErr instanceof Error ? enqueueErr.message : String(enqueueErr);
+          console.warn(
+            `[PipelineContext] pipeline-chain-worker unavailable for "${nextStage}", falling back to client timer:`,
+            msg
+          );
+        }
+
+        if (!mountedRef.current) return;
+        scheduleNextStage(nextStage, delayMs);
       };
 
       try {
@@ -645,14 +694,14 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
               toast({ variant: "destructive", title: "⚠️ Planning não gerou stories. Execução não iniciada." });
             } else {
               toast({ title: `✅ Planning concluído com ${storiesCount} stories! ${nextChain.label} — iniciando automaticamente...` });
-              scheduleNextStage(nextChain.fn, 1500);
+              await enqueueOrScheduleNextStage(nextChain.fn, 1500);
               return;
             }
           } else {
             const isSkipped = result.skipped === true;
             const icon = isSkipped ? "⏭️" : "✅";
             toast({ title: `${icon} ${isSkipped ? "Pulado" : "Concluído"}! ${nextChain.label} — iniciando automaticamente...` });
-            scheduleNextStage(nextChain.fn, 1500);
+            await enqueueOrScheduleNextStage(nextChain.fn, 1500);
             return;
           }
         }

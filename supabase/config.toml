@@ -747,3 +747,15 @@ verify_jwt = false
 
 [functions.subscription-webhook]
 verify_jwt = false
+
+[functions.org-invitations]
+verify_jwt = false
+
+[functions.pipeline-chain-worker]
+verify_jwt = false
+
+[functions.stripe-checkout]
+verify_jwt = false
+
+[functions.stripe-portal]
+verify_jwt = false

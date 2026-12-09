@@ -89,6 +89,17 @@ export async function enforceUsageLimits(
     .eq("organization_id", organizationId)
     .maybeSingle();
 
+  // Reject disputed billing accounts explicitly (Phase 3B risk enforcement)
+  if (billing && String(billing.risk_flag || "").toLowerCase() === "disputed") {
+    return {
+      allowed: false,
+      reason: "Conta em disputa de pagamento. Entre em contato com o suporte.",
+      error_code: "BILLING_DISPUTED",
+      current: { initiatives: 0, tokens: 0, deployments: 0, parallel_runs: 0 },
+      limits: { max_initiatives: 0, max_tokens: 0, max_deployments: 0, max_parallel_runs: 0 },
+    };
+  }
+
   // Reject suspended/canceled billing accounts explicitly
   if (billing && ["canceled", "unpaid"].includes(String(billing.billing_status || "").toLowerCase())) {
     return {
@@ -108,9 +119,13 @@ export async function enforceUsageLimits(
     max_parallel_runs: 2,
   };
 
+  // Bonus credits from purchased packs extend monthly token capacity (1 credit = 1,000 tokens)
+  const rawBonusCredits = Number(billing?.bonus_credits ?? 0);
+  const bonusTokens = Number.isFinite(rawBonusCredits) ? Math.max(0, rawBonusCredits) * 1000 : 0;
+
   const limits = {
     max_initiatives: plan.max_initiatives_per_month,
-    max_tokens: plan.max_tokens_per_month,
+    max_tokens: plan.max_tokens_per_month + bonusTokens,
     max_deployments: plan.max_deployments_per_month,
     max_parallel_runs: plan.max_parallel_runs,
   };

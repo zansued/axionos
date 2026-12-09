@@ -14,7 +14,8 @@
  */
 
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
-import { requireCronOrServiceRole } from "../_shared/auth.ts";
+import { SYSTEM_USER_ID, requireCronOrServiceRole } from "../_shared/auth.ts";
+import { TRANSITIONAL_STAGE_MAP, resolveStageFunction } from "../_shared/pipeline-chain-map.ts";
 
 const STALL_THRESHOLD_HOURS = 48;
 const MAX_AUTO_RETRIES = 2;
@@ -87,8 +88,9 @@ Deno.serve(async (req) => {
     const results: Array<{ id: string; title: string; status: string; action: string }> = [];
 
     for (const initiative of stalledInitiatives) {
-      const metadata = (initiative.metadata as Record<string, any>) || {};
-      const autoRetryCount = metadata.auto_retry_count || 0;
+      const metadata = (initiative.metadata as Record<string, unknown>) || {};
+      const autoRetryCount =
+        typeof metadata.auto_retry_count === "number" ? metadata.auto_retry_count : 0;
 
       // Check retry limit
       if (autoRetryCount >= MAX_AUTO_RETRIES) {
@@ -114,18 +116,37 @@ Deno.serve(async (req) => {
 
       try {
         if (isTransitional) {
-          // Re-trigger the pipeline for this initiative via run-initiative-pipeline
-          const pipelineRes = await fetch(`${supabaseUrl}/functions/v1/run-initiative-pipeline`, {
+          // Resolve transitional DB stage_status to its canonical stage & modular Edge Function
+          const canonicalStage = Object.prototype.hasOwnProperty.call(
+            TRANSITIONAL_STAGE_MAP,
+            initiative.stage_status,
+          )
+            ? TRANSITIONAL_STAGE_MAP[initiative.stage_status]
+            : initiative.stage_status;
+          const modularFn = resolveStageFunction(canonicalStage);
+          const targetFn = modularFn ?? "run-initiative-pipeline";
+
+          const pipelineRes = await fetch(`${supabaseUrl}/functions/v1/${targetFn}`, {
             method: "POST",
             headers: {
               "Content-Type": "application/json",
               "Authorization": `Bearer ${serviceRoleKey}`,
+              "x-system-user-id": SYSTEM_USER_ID,
             },
-            body: JSON.stringify({
-              initiativeId: initiative.id,
-              action: "run_stage",
-              stage: initiative.stage_status,
-            }),
+            body: JSON.stringify(
+              modularFn
+                ? {
+                    initiativeId: initiative.id,
+                    organizationId: initiative.organization_id,
+                    userId: SYSTEM_USER_ID,
+                    stage: canonicalStage,
+                  }
+                : {
+                    initiativeId: initiative.id,
+                    action: "run_stage",
+                    stage: initiative.stage_status,
+                  },
+            ),
           });
 
           const retryResult = pipelineRes.ok ? "retried" : `retry_failed_${pipelineRes.status}`;
@@ -148,8 +169,14 @@ Deno.serve(async (req) => {
             entity_id: initiative.id,
             severity: "info",
             organization_id: initiative.organization_id,
-            message: `Auto-retry #${autoRetryCount + 1} para "${initiative.title}" em estado "${initiative.stage_status}".`,
-            metadata: { stage_status: initiative.stage_status, retry_number: autoRetryCount + 1, result: retryResult },
+            message: `Auto-retry #${autoRetryCount + 1} para "${initiative.title}" em estado "${initiative.stage_status}" via "${targetFn}".`,
+            metadata: {
+              stage_status: initiative.stage_status,
+              canonical_stage: canonicalStage,
+              target_function: targetFn,
+              retry_number: autoRetryCount + 1,
+              result: retryResult,
+            },
           });
 
           results.push({ id: initiative.id, title: initiative.title, status: initiative.stage_status, action: retryResult });

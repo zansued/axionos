@@ -1,4 +1,4 @@
-import { Suspense } from "react";
+import { Suspense, lazy } from "react";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 // Build trigger: fix-node-version-v5
 import { Toaster } from "@/components/ui/toaster";
@@ -23,6 +23,11 @@ import { BuilderRoutes } from "@/routes/builder-routes";
 import { OwnerRoutes } from "@/routes/owner-routes";
 import { LegacyRedirects } from "@/routes/legacy-redirects";
 import { Dashboard, Auth, NotFound } from "@/routes/lazy-pages";
+
+const AcceptInvite = lazy(() => import("@/pages/AcceptInvite"));
+const ResetPassword = lazy(() => import("@/pages/ResetPassword"));
+const PrivacyPolicy = lazy(() => import("@/pages/PrivacyPolicy"));
+const TermsOfService = lazy(() => import("@/pages/TermsOfService"));
 
 // ─── Config ─────────────────────────────────────────────────────────────────
 
@@ -67,8 +72,12 @@ const App = () => (
                           <KeyboardShortcutsManager />
                           <Suspense fallback={<PageLoadingFallback />}>
                             <Routes>
-                              {/* Auth & Landing */}
+                              {/* Auth, Invites, Legal & Landing */}
                               <Route path="/auth" element={<AuthRoute><Auth /></AuthRoute>} />
+                              <Route path="/reset-password" element={<ResetPassword />} />
+                              <Route path="/invite/:token" element={<AcceptInvite />} />
+                              <Route path="/privacy" element={<PrivacyPolicy />} />
+                              <Route path="/terms" element={<TermsOfService />} />
                               <Route path="/" element={<Dashboard />} />
 
                               {/* Builder Mode — /builder/* */}

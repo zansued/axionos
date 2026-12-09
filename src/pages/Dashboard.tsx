@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { useAuth } from "@/contexts/AuthContext";
 import { useI18n } from "@/contexts/I18nContext";
 import { AppLayout } from "@/components/AppLayout";
@@ -274,6 +274,16 @@ function LandingPage() {
             </button>
           ))}
         </motion.div>
+        {/* Legal footer */}
+        <footer className="mt-10 flex items-center justify-center gap-4 text-[11px] text-muted-foreground/60">
+          <Link to="/terms" className="hover:text-foreground transition-colors">
+            {locale === "pt-BR" ? "Termos de Uso" : "Terms of Service"}
+          </Link>
+          <span>·</span>
+          <Link to="/privacy" className="hover:text-foreground transition-colors">
+            {locale === "pt-BR" ? "Privacidade (LGPD)" : "Privacy Policy"}
+          </Link>
+        </footer>
       </div>
     </div>
   );

@@ -1,20 +1,35 @@
-import { createContext, useContext, useEffect, useState, ReactNode, useCallback } from "react";
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  ReactNode,
+  useCallback,
+} from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/contexts/AuthContext";
 import { useToast } from "@/hooks/use-toast";
 import { setObservabilityUser } from "@/lib/observability";
+import {
+  applyBrandTheme,
+  parseBrandConfig,
+  resetBrandTheme,
+  type BrandConfig,
+} from "@/lib/brand-theme";
 
 export type PlatformRole = "platform_admin" | "platform_reviewer" | null;
 
-interface Organization {
+export interface Organization {
   id: string;
   name: string;
   slug: string;
   logo_url: string | null;
+  brand_config?: BrandConfig | null;
 }
 
-interface Workspace {
+export interface Workspace {
   id: string;
   organization_id: string;
   name: string;
@@ -22,7 +37,7 @@ interface Workspace {
   description: string | null;
 }
 
-interface OrgMember {
+export interface OrgMember {
   id: string;
   user_id: string;
   role: "owner" | "admin" | "editor" | "reviewer" | "viewer";
@@ -38,12 +53,25 @@ interface OrgContextType {
   userRole: string | null;
   platformRole: PlatformRole;
   isPlatformAdmin: boolean;
+  brandConfig: BrandConfig;
   loading: boolean;
   setCurrentOrg: (org: Organization) => void;
   setCurrentWorkspace: (ws: Workspace) => void;
   createOrganization: (name: string, slug: string) => Promise<Organization>;
   createWorkspace: (name: string, slug: string, description?: string) => Promise<Workspace>;
+  updateBrandConfig: (config: BrandConfig) => Promise<void>;
   refreshOrgs: () => Promise<void>;
+}
+
+function normalizeOrganization(raw: Record<string, unknown>): Organization {
+  const parsedBrand = parseBrandConfig(raw.brand_config);
+  return {
+    id: String(raw.id ?? ""),
+    name: String(raw.name ?? ""),
+    slug: String(raw.slug ?? ""),
+    logo_url: typeof raw.logo_url === "string" ? raw.logo_url : null,
+    brand_config: Object.keys(parsedBrand).length > 0 ? parsedBrand : null,
+  };
 }
 
 const OrgContext = createContext<OrgContextType | undefined>(undefined);
@@ -61,6 +89,12 @@ export function OrgProvider({ children }: { children: ReactNode }) {
   const [platformRole, setPlatformRole] = useState<PlatformRole>(null);
   const [loading, setLoading] = useState(true);
   const [memberLoading, setMemberLoading] = useState(false);
+  const [orgDataVersion, setOrgDataVersion] = useState(0);
+
+  const brandConfig = useMemo<BrandConfig>(
+    () => parseBrandConfig(currentOrg?.brand_config),
+    [currentOrg?.brand_config]
+  );
 
   const setCurrentOrg = useCallback(
     (org: Organization) => {
@@ -84,6 +118,7 @@ export function OrgProvider({ children }: { children: ReactNode }) {
       setMemberLoading(false);
       setLoading(false);
       setObservabilityUser(undefined, undefined);
+      resetBrandTheme();
       return;
     }
 
@@ -127,14 +162,16 @@ export function OrgProvider({ children }: { children: ReactNode }) {
       return;
     }
 
-    const orgs = orgsRes.data;
+    const orgs = (orgsRes.data ?? []).map((row) =>
+      normalizeOrganization(row as unknown as Record<string, unknown>)
+    );
 
-    if (orgs && orgs.length > 0) {
+    if (orgs.length > 0) {
       setOrganizations(orgs);
       const savedOrgId = localStorage.getItem("aios_current_org");
       const found = orgs.find((o) => o.id === savedOrgId);
-      setMemberLoading(true);
       setCurrentOrgState(found || orgs[0]);
+      setOrgDataVersion((v) => v + 1);
     } else {
       // Auto-create default org for new users using atomic RPC
       try {
@@ -159,10 +196,14 @@ export function OrgProvider({ children }: { children: ReactNode }) {
           .select("*")
           .order("created_at", { ascending: true });
 
-        if (refreshedOrgs && refreshedOrgs.length > 0) {
-          setOrganizations(refreshedOrgs);
-          setMemberLoading(true);
-          setCurrentOrgState(refreshedOrgs[0]);
+        const normalizedRefreshed = (refreshedOrgs ?? []).map((row) =>
+          normalizeOrganization(row as unknown as Record<string, unknown>)
+        );
+
+        if (normalizedRefreshed.length > 0) {
+          setOrganizations(normalizedRefreshed);
+          setCurrentOrgState(normalizedRefreshed[0]);
+          setOrgDataVersion((v) => v + 1);
         }
       } catch (e) {
         console.error("Org setup error:", e);
@@ -171,9 +212,23 @@ export function OrgProvider({ children }: { children: ReactNode }) {
     setLoading(false);
   }, [user, authLoading, toast]);
 
-  // Fetch workspaces and members when org changes (with cancellation guard)
+  // Apply whitelabel brand theme whenever currentOrg / brandConfig or auth state changes
   useEffect(() => {
-    if (!currentOrg || !user) {
+    if (!user) {
+      resetBrandTheme();
+      return;
+    }
+    if (currentOrg) {
+      applyBrandTheme(brandConfig);
+    } else {
+      resetBrandTheme();
+    }
+  }, [user, currentOrg, brandConfig]);
+
+  // Fetch workspaces and members when active org ID changes (with cancellation guard)
+  const currentOrgId = currentOrg?.id ?? null;
+  useEffect(() => {
+    if (!currentOrgId || !user) {
       setWorkspaces([]);
       setCurrentWorkspace(null);
       setMembers([]);
@@ -184,20 +239,20 @@ export function OrgProvider({ children }: { children: ReactNode }) {
 
     let cancelled = false;
     setMemberLoading(true);
-    localStorage.setItem("aios_current_org", currentOrg.id);
-    setObservabilityUser(user.id, currentOrg.id);
+    localStorage.setItem("aios_current_org", currentOrgId);
+    setObservabilityUser(user.id, currentOrgId);
 
     const loadOrgData = async () => {
       const [wsRes, memRes] = await Promise.all([
         supabase
           .from("workspaces")
           .select("*")
-          .eq("organization_id", currentOrg.id)
+          .eq("organization_id", currentOrgId)
           .order("created_at"),
         supabase
           .from("organization_members")
           .select("*")
-          .eq("organization_id", currentOrg.id),
+          .eq("organization_id", currentOrgId),
       ]);
 
       if (cancelled) return;
@@ -222,7 +277,7 @@ export function OrgProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [currentOrg, user]);
+  }, [currentOrgId, user, orgDataVersion]);
 
   useEffect(() => {
     if (currentWorkspace) {
@@ -240,8 +295,12 @@ export function OrgProvider({ children }: { children: ReactNode }) {
       _slug: slug,
     });
     if (error) throw error;
+    const created = data as unknown as Organization;
+    if (created && typeof created.id === "string" && created.id.length > 0) {
+      localStorage.setItem("aios_current_org", created.id);
+    }
     await fetchOrgs();
-    return data as unknown as Organization;
+    return created;
   };
 
   const createWorkspace = async (name: string, slug: string, description?: string) => {
@@ -257,6 +316,45 @@ export function OrgProvider({ children }: { children: ReactNode }) {
     return data;
   };
 
+  const updateBrandConfig = useCallback(
+    async (config: BrandConfig) => {
+      if (!currentOrg) throw new Error("Nenhuma organização selecionada");
+      const sanitized = parseBrandConfig(config);
+      const nextBrand = Object.keys(sanitized).length > 0 ? sanitized : null;
+
+      const orgBrandUpdater = supabase as unknown as {
+        from: (table: "organizations") => {
+          update: (values: { brand_config: BrandConfig }) => {
+            eq: (
+              col: "id",
+              val: string
+            ) => PromiseLike<{ error: { message?: string } | null }>;
+          };
+        };
+      };
+
+      const { error } = await orgBrandUpdater
+        .from("organizations")
+        .update({ brand_config: sanitized })
+        .eq("id", currentOrg.id);
+
+      if (error) {
+        throw new Error(error.message || "Não foi possível salvar o branding da organização.");
+      }
+
+      setOrganizations((prev) =>
+        prev.map((org) =>
+          org.id === currentOrg.id ? { ...org, brand_config: nextBrand } : org
+        )
+      );
+      setCurrentOrgState((prev) =>
+        prev && prev.id === currentOrg.id ? { ...prev, brand_config: nextBrand } : prev
+      );
+      applyBrandTheme(sanitized);
+    },
+    [currentOrg]
+  );
+
   return (
     <OrgContext.Provider
       value={{
@@ -268,11 +366,13 @@ export function OrgProvider({ children }: { children: ReactNode }) {
         userRole,
         platformRole,
         isPlatformAdmin: platformRole === "platform_admin",
+        brandConfig,
         loading: authLoading || loading || memberLoading,
         setCurrentOrg,
         setCurrentWorkspace,
         createOrganization,
         createWorkspace,
+        updateBrandConfig,
         refreshOrgs: fetchOrgs,
       }}
     >

@@ -3,6 +3,9 @@ import { User, Session } from "@supabase/supabase-js";
 import { useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { setObservabilityUser } from "@/lib/observability";
+import { resolvePostAuthRedirect } from "@/lib/auth-redirect";
+
+export type OAuthProvider = "github" | "google";
 
 interface AuthContextType {
   user: User | null;
@@ -10,6 +13,9 @@ interface AuthContextType {
   loading: boolean;
   signIn: (email: string, password: string) => Promise<void>;
   signUp: (email: string, password: string, displayName?: string) => Promise<void>;
+  signInWithOAuth: (provider: OAuthProvider, redirectPath?: string) => Promise<void>;
+  resetPassword: (email: string) => Promise<void>;
+  updatePassword: (newPassword: string) => Promise<void>;
   signOut: () => Promise<void>;
 }
 
@@ -43,11 +49,54 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   const signUp = async (email: string, password: string, displayName?: string) => {
-    const { error } = await supabase.auth.signUp({
+    const { data, error } = await supabase.auth.signUp({
       email,
       password,
       options: { data: { display_name: displayName } },
     });
+    if (error) throw error;
+
+    // Record LGPD/Terms consent best-effort when a session is immediately active
+    if (data.user?.id && data.session) {
+      await Promise.resolve(
+        (
+          supabase as unknown as {
+            from: (table: string) => {
+              insert: (rows: Record<string, unknown>[]) => PromiseLike<unknown>;
+            };
+          }
+        )
+          .from("user_consents")
+          .insert([
+            {
+              user_id: data.user.id,
+              consent_type: "terms_and_privacy",
+              version: "2026-12",
+              user_agent: typeof navigator !== "undefined" ? navigator.userAgent.slice(0, 250) : null,
+            },
+          ])
+      ).catch(() => undefined);
+    }
+  };
+
+  const signInWithOAuth = async (provider: OAuthProvider, redirectPath?: string) => {
+    const targetPath = resolvePostAuthRedirect(redirectPath, "/builder/projects");
+    const redirectTo = `${window.location.origin}${targetPath}`;
+    const { error } = await supabase.auth.signInWithOAuth({
+      provider,
+      options: { redirectTo },
+    });
+    if (error) throw error;
+  };
+
+  const resetPassword = async (email: string) => {
+    const redirectTo = `${window.location.origin}/reset-password`;
+    const { error } = await supabase.auth.resetPasswordForEmail(email, { redirectTo });
+    if (error) throw error;
+  };
+
+  const updatePassword = async (newPassword: string) => {
+    const { error } = await supabase.auth.updateUser({ password: newPassword });
     if (error) throw error;
   };
 
@@ -58,7 +107,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   return (
-    <AuthContext.Provider value={{ user, session, loading, signIn, signUp, signOut }}>
+    <AuthContext.Provider
+      value={{
+        user,
+        session,
+        loading,
+        signIn,
+        signUp,
+        signInWithOAuth,
+        resetPassword,
+        updatePassword,
+        signOut,
+      }}
+    >
       {children}
     </AuthContext.Provider>
   );

@@ -1,21 +1,30 @@
-MIT License
+AxionOS — Proprietary Commercial License
 
-Copyright (c) 2024-2026 AxionOS
+Copyright (c) 2024-2026 AxionOS. All Rights Reserved.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+NOTICE: All source code, architecture, prompts, algorithms, user interface
+designs, documentation, and related assets contained in this repository are
+the exclusive, confidential, and proprietary intellectual property of AxionOS.
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+RESTRICTIONS:
+Without a prior, express, written commercial or whitelabel license agreement
+signed by AxionOS, no person or entity may:
+  1. Copy, reproduce, modify, adapt, translate, or create derivative works
+     from any part of this software;
+  2. Distribute, sublicense, sell, rent, lease, publish, host, or make this
+     software available to any third party (including as a competing SaaS or
+     whitelabel offering);
+  3. Reverse engineer, decompile, or attempt to extract proprietary prompts,
+     billing enforcement, or security mechanisms.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+CUSTOMER GENERATED CODE:
+Notwithstanding the above, software source code generated specifically for a
+paying customer's initiative through the hosted AxionOS service belongs to
+that customer in accordance with the AxionOS Terms of Service.
+
+DISCLAIMER:
+THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT.
+
+For commercial, enterprise, or whitelabel licensing inquiries, contact AxionOS.

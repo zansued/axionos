@@ -8,6 +8,7 @@ import { LogOut, ChevronLeft, ChevronDown, ChevronRight, Settings } from "lucide
 import { motion, AnimatePresence } from "framer-motion";
 import { NavLink } from "@/components/NavLink";
 import { useAuth } from "@/contexts/AuthContext";
+import { useOrg } from "@/contexts/OrgContext";
 import { useI18n } from "@/contexts/I18nContext";
 import { useRoleBasedExperience } from "@/hooks/useRoleBasedExperience";
 import {
@@ -189,7 +190,15 @@ export function AppSidebar() {
   const { open, setOpen } = useSidebar();
   const collapsed = !open;
   const { signOut, user } = useAuth();
+  const { brandConfig } = useOrg();
+  const [logoSrc, setLogoSrc] = useState<string>(axionLogo);
   const { t } = useI18n();
+
+  useEffect(() => {
+    setLogoSrc(brandConfig.logo_url || axionLogo);
+  }, [brandConfig.logo_url]);
+
+  const brandName = brandConfig.app_name?.trim() || "";
   const navigate = useNavigate();
   const location = useLocation();
   const { canonicalRole, navGroups } = useRoleBasedExperience();
@@ -264,7 +273,12 @@ export function AppSidebar() {
                     className="flex items-center gap-2 cursor-pointer hover:opacity-80 transition-opacity"
                     aria-label={collapsed ? t("nav.expandSidebar") : t("nav.collapseSidebar")}
                   >
-                    <img src={axionLogo} alt="AxionOS" className="h-7 w-7 shrink-0" />
+                    <img
+                      src={logoSrc}
+                      alt={brandName || "AxionOS"}
+                      onError={() => setLogoSrc(axionLogo)}
+                      className="h-7 w-7 shrink-0 rounded object-contain"
+                    />
                     <motion.span
                       animate={{
                         opacity: collapsed ? 0 : 1,
@@ -273,7 +287,13 @@ export function AppSidebar() {
                       transition={{ duration: 0.2, ease: "easeInOut" }}
                       className="font-display text-sm font-semibold tracking-tight whitespace-nowrap overflow-hidden"
                     >
-                      Axion<span className="font-normal text-muted-foreground">OS</span>
+                      {brandName ? (
+                        brandName
+                      ) : (
+                        <>
+                          Axion<span className="font-normal text-muted-foreground">OS</span>
+                        </>
+                      )}
                     </motion.span>
                   </button>
                   <motion.div

@@ -9,6 +9,8 @@ import { supabase } from "@/integrations/supabase/client";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useToast } from "@/hooks/use-toast";
 import { buildZipBlob } from "@/lib/zip-builder";
+import type { PreviewFile } from "@/lib/preview-bundler";
+import { SandboxedPreview } from "@/components/initiatives/SandboxedPreview";
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
@@ -17,7 +19,7 @@ import {
   DialogHeader, DialogTitle,
 } from "@/components/ui/dialog";
 import {
-  Code2, FolderTree, FileCode, FileJson, FileType, FileText,
+  Code2, Eye, FolderTree, FileCode, FileJson, FileType, FileText,
   ChevronRight, ChevronDown, Copy, Check, Loader2,
   Download, Archive, Sparkles, Search, CheckCircle2, Rocket, GitBranch
 } from "lucide-react";
@@ -164,6 +166,7 @@ function TreeItem({
 }
 
 export function InitiativeCodePreview({ initiativeId, organizationId }: InitiativeCodePreviewProps) {
+  const [activeView, setActiveView] = useState<"code" | "preview">("code");
   const [selectedFile, setSelectedFile] = useState<CodeFile | null>(null);
   const [copied, setCopied] = useState(false);
   const [modifyOpen, setModifyOpen] = useState(false);
@@ -178,6 +181,20 @@ export function InitiativeCodePreview({ initiativeId, organizationId }: Initiati
   const [selectedGitConnId, setSelectedGitConnId] = useState<string>("");
   const { toast } = useToast();
   const queryClient = useQueryClient();
+
+  const { data: initiativeMeta } = useQuery({
+    queryKey: ["initiative-preview-meta", initiativeId],
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("initiatives")
+        .select("title, deploy_url")
+        .eq("id", initiativeId)
+        .maybeSingle();
+      if (error) return null;
+      return data;
+    },
+    enabled: !!initiativeId,
+  });
 
   const { data: gitConnections = [] } = useQuery({
     queryKey: ["git-connections", organizationId],
@@ -242,6 +259,16 @@ export function InitiativeCodePreview({ initiativeId, organizationId }: Initiati
   });
 
   const tree = useMemo(() => buildTree(codeFiles), [codeFiles]);
+
+  const previewFiles = useMemo<PreviewFile[]>(
+    () =>
+      codeFiles.map((f) => ({
+        file_path: f.file_path,
+        content: f.content,
+        language: f.language,
+      })),
+    [codeFiles]
+  );
 
   const fileTypeCounts = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -456,11 +483,43 @@ export function InitiativeCodePreview({ initiativeId, organizationId }: Initiati
     <>
       <Card className="border-border/50">
         <CardHeader className="pb-2">
-          <div className="flex items-center justify-between">
-            <CardTitle className="text-sm font-display flex items-center gap-2">
-              <Code2 className="h-4 w-4 text-primary" /> Código Gerado
-            </CardTitle>
-            <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-3">
+              <CardTitle className="text-sm font-display flex items-center gap-2">
+                <Code2 className="h-4 w-4 text-primary" /> Código Gerado
+              </CardTitle>
+              <div
+                className="inline-flex items-center rounded-md border border-border/50 bg-muted/30 p-0.5"
+                role="tablist"
+                aria-label="Modo de visualização do projeto"
+              >
+                <Button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeView === "code"}
+                  variant={activeView === "code" ? "secondary" : "ghost"}
+                  size="sm"
+                  className="h-7 gap-1.5 px-2.5 text-xs"
+                  onClick={() => setActiveView("code")}
+                >
+                  <Code2 className="h-3.5 w-3.5" />
+                  Código
+                </Button>
+                <Button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeView === "preview"}
+                  variant={activeView === "preview" ? "secondary" : "ghost"}
+                  size="sm"
+                  className="h-7 gap-1.5 px-2.5 text-xs"
+                  onClick={() => setActiveView("preview")}
+                >
+                  <Eye className="h-3.5 w-3.5" />
+                  Preview
+                </Button>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
               <Button variant="outline" size="sm" className="gap-1.5 text-xs border-primary/30 text-primary hover:bg-primary/10" onClick={() => setReviewOpen(true)}>
                 <Search className="h-3.5 w-3.5" />
                 Revisar Projeto com IA
@@ -483,66 +542,74 @@ export function InitiativeCodePreview({ initiativeId, organizationId }: Initiati
           </div>
         </CardHeader>
         <CardContent>
-          <div className="grid grid-cols-[220px,1fr] gap-3 min-h-[350px]">
-            <ScrollArea className="h-[400px] rounded border border-border/30 bg-muted/10 p-1.5">
-              {tree.children.map((node) => (
-                <TreeItem
-                  key={node.path}
-                  node={node}
-                  depth={0}
-                  selectedPath={selectedFile?.file_path || null}
-                  onSelect={setSelectedFile}
-                />
-              ))}
-            </ScrollArea>
+          {activeView === "preview" ? (
+            <SandboxedPreview
+              files={previewFiles}
+              deployUrl={initiativeMeta?.deploy_url ?? null}
+              projectTitle={initiativeMeta?.title}
+            />
+          ) : (
+            <div className="grid grid-cols-[220px,1fr] gap-3 min-h-[350px]">
+              <ScrollArea className="h-[400px] rounded border border-border/30 bg-muted/10 p-1.5">
+                {tree.children.map((node) => (
+                  <TreeItem
+                    key={node.path}
+                    node={node}
+                    depth={0}
+                    selectedPath={selectedFile?.file_path || null}
+                    onSelect={setSelectedFile}
+                  />
+                ))}
+              </ScrollArea>
 
-            <div className="rounded border border-border/30 bg-[hsl(var(--card))] overflow-hidden flex flex-col">
-              {selectedFile ? (
-                <>
-                  <div className="flex items-center justify-between px-3 py-1.5 border-b border-border/30 bg-muted/20">
-                    <div className="flex items-center gap-2 min-w-0">
-                      {getFileIcon(selectedFile.file_path)}
-                      <span className="text-xs font-mono text-foreground/80 truncate">{selectedFile.file_path}</span>
-                      {selectedFile.file_type && (
-                        <Badge variant="secondary" className={`text-[9px] shrink-0 ${typeColorMap[selectedFile.file_type] || typeColorMap.other}`}>
-                          {selectedFile.file_type}
-                        </Badge>
-                      )}
+              <div className="rounded border border-border/30 bg-[hsl(var(--card))] overflow-hidden flex flex-col">
+                {selectedFile ? (
+                  <>
+                    <div className="flex items-center justify-between px-3 py-1.5 border-b border-border/30 bg-muted/20">
+                      <div className="flex items-center gap-2 min-w-0">
+                        {getFileIcon(selectedFile.file_path)}
+                        <span className="text-xs font-mono text-foreground/80 truncate">{selectedFile.file_path}</span>
+                        {selectedFile.file_type && (
+                          <Badge variant="secondary" className={`text-[9px] shrink-0 ${typeColorMap[selectedFile.file_type] || typeColorMap.other}`}>
+                            {selectedFile.file_type}
+                          </Badge>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <Button variant="ghost" size="icon" className="h-6 w-6" onClick={handleDownloadFile} title="Download arquivo">
+                          <Download className="h-3 w-3" />
+                        </Button>
+                        <Button variant="ghost" size="icon" className="h-6 w-6" onClick={handleCopy} title="Copiar">
+                          {copied ? <Check className="h-3 w-3 text-green-400" /> : <Copy className="h-3 w-3" />}
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-6 w-6 text-primary"
+                          onClick={() => setModifyOpen(true)}
+                          title="Modificar com IA"
+                        >
+                          <Sparkles className="h-3 w-3" />
+                        </Button>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-1 shrink-0">
-                      <Button variant="ghost" size="icon" className="h-6 w-6" onClick={handleDownloadFile} title="Download arquivo">
-                        <Download className="h-3 w-3" />
-                      </Button>
-                      <Button variant="ghost" size="icon" className="h-6 w-6" onClick={handleCopy} title="Copiar">
-                        {copied ? <Check className="h-3 w-3 text-green-400" /> : <Copy className="h-3 w-3" />}
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        className="h-6 w-6 text-primary"
-                        onClick={() => setModifyOpen(true)}
-                        title="Modificar com IA"
-                      >
-                        <Sparkles className="h-3 w-3" />
-                      </Button>
+                    <ScrollArea className="flex-1 h-[360px]">
+                      <pre className="text-xs font-mono p-3 leading-5 text-foreground/90 whitespace-pre-wrap overflow-x-auto">
+                        <code>{selectedFile.content}</code>
+                      </pre>
+                    </ScrollArea>
+                  </>
+                ) : (
+                  <div className="flex-1 flex items-center justify-center text-muted-foreground/40">
+                    <div className="text-center">
+                      <FileCode className="h-8 w-8 mx-auto mb-2" />
+                      <p className="text-xs">Selecione um arquivo na árvore</p>
                     </div>
                   </div>
-                  <ScrollArea className="flex-1 h-[360px]">
-                    <pre className="text-xs font-mono p-3 leading-5 text-foreground/90 whitespace-pre-wrap overflow-x-auto">
-                      <code>{selectedFile.content}</code>
-                    </pre>
-                  </ScrollArea>
-                </>
-              ) : (
-                <div className="flex-1 flex items-center justify-center text-muted-foreground/40">
-                  <div className="text-center">
-                    <FileCode className="h-8 w-8 mx-auto mb-2" />
-                    <p className="text-xs">Selecione um arquivo na árvore</p>
-                  </div>
-                </div>
-              )}
+                )}
+              </div>
             </div>
-          </div>
+          )}
         </CardContent>
       </Card>
 
