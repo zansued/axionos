@@ -1,9 +1,15 @@
 import { createContext, useContext, useEffect, useState, ReactNode } from "react";
 import { User, Session } from "@supabase/supabase-js";
+import { useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
+import { lovable } from "@/integrations/lovable/index";
 import { setObservabilityUser } from "@/lib/observability";
-import { resolvePostAuthRedirect } from "@/lib/auth-redirect";
+import {
+  clearPostAuthTarget,
+  rememberPostAuthTarget,
+  resolvePostAuthRedirect,
+} from "@/lib/auth-redirect";
 
 export type OAuthProvider = "github" | "google";
 
@@ -26,6 +32,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session | null>(null);
   const [loading, setLoading] = useState(true);
   const queryClient = useQueryClient();
+  const navigate = useNavigate();
 
   useEffect(() => {
     // onAuthStateChange fires immediately with the current session on mount,
@@ -81,6 +88,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const signInWithOAuth = async (provider: OAuthProvider, redirectPath?: string) => {
     const targetPath = resolvePostAuthRedirect(redirectPath, "/builder/projects");
+
+    if (provider === "google") {
+      // Managed sign-in must return to a public same-origin URL, so the intended
+      // destination is remembered and restored once the session exists.
+      rememberPostAuthTarget(targetPath);
+      const result = await lovable.auth.signInWithOAuth("google", {
+        redirect_uri: window.location.origin,
+      });
+      if (result.error) {
+        clearPostAuthTarget();
+        throw result.error;
+      }
+      if (result.redirected) return;
+      // Session was set in place (popup flow): go straight to the destination.
+      clearPostAuthTarget();
+      navigate(targetPath, { replace: true });
+      return;
+    }
+
     const redirectTo = `${window.location.origin}${targetPath}`;
     const { error } = await supabase.auth.signInWithOAuth({
       provider,

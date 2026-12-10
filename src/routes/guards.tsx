@@ -1,8 +1,9 @@
 import { Navigate } from "react-router-dom";
 import { useAuth } from "@/contexts/AuthContext";
 import { SurfaceGuard } from "@/components/SurfaceGuard";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useLocation } from "react-router-dom";
+import { consumePostAuthTarget } from "@/lib/auth-redirect";
 
 export function ProtectedRoute({ children }: { children: React.ReactNode }) {
   const { user, loading } = useAuth();
@@ -19,8 +20,10 @@ export function ProtectedRoute({ children }: { children: React.ReactNode }) {
 
 export function AuthRoute({ children }: { children: React.ReactNode }) {
   const { user, loading } = useAuth();
+  // Read once per mount so a full-page OAuth return lands on the intended page.
+  const [postAuthTarget] = useState(consumePostAuthTarget);
   if (loading) return null;
-  if (user) return <Navigate to="/builder/projects" replace />;
+  if (user) return <Navigate to={postAuthTarget ?? "/builder/projects"} replace />;
   return <>{children}</>;
 }
 

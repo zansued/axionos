@@ -1,10 +1,18 @@
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@300;400;500&family=Space+Grotesk:wght@400;500;600;700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Google+Sans:wght@500&display=swap');
 @import './styles/design-tokens.css';
 @import './styles/theme.css';
 
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+@layer utilities {
+  /* Required by Google's sign-in button branding; falls back to the app font. */
+  .font-google-sans {
+    font-family: 'Google Sans', 'Inter', sans-serif;
+  }
+}
 
 #lovable-badge {
   display: none !important;

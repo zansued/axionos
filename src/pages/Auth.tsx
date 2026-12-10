@@ -13,7 +13,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useToast } from "@/hooks/use-toast";
 import { motion } from "framer-motion";
 import axionLogo from "@/assets/axion-logo.png";
-import { Sparkles, Github, Chrome, ArrowLeft, MailCheck } from "lucide-react";
+import { Sparkles, Github, ArrowLeft, MailCheck } from "lucide-react";
+import { GoogleSignInButton } from "@/components/auth/GoogleSignInButton";
 
 function getErrorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
@@ -309,26 +310,22 @@ export default function Auth() {
               ) : (
                 <>
                   {/* OAuth Providers */}
-                  <div className="grid grid-cols-2 gap-2">
+                  <div className="space-y-2">
+                    <GoogleSignInButton
+                      theme="dark"
+                      loading={oauthLoading === "google"}
+                      disabled={oauthLoading !== null || loading}
+                      onClick={() => handleOAuth("google")}
+                    />
                     <Button
                       type="button"
                       variant="outline"
-                      className="border-white/[0.12] bg-white/[0.03] text-white hover:bg-white/[0.08]"
+                      className="h-10 w-full gap-0 rounded-md pl-3 pr-3 border-white/[0.12] bg-white/[0.03] text-white hover:bg-white/[0.08] [&_svg]:size-[18px]"
                       disabled={oauthLoading !== null || loading}
                       onClick={() => handleOAuth("github")}
                     >
-                      <Github className="mr-2 h-4 w-4" />
-                      {oauthLoading === "github" ? "..." : "GitHub"}
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      className="border-white/[0.12] bg-white/[0.03] text-white hover:bg-white/[0.08]"
-                      disabled={oauthLoading !== null || loading}
-                      onClick={() => handleOAuth("google")}
-                    >
-                      <Chrome className="mr-2 h-4 w-4" />
-                      {oauthLoading === "google" ? "..." : "Google"}
+                      <Github className="mr-[10px] h-[18px] w-[18px]" />
+                      {isPt ? "Continuar com GitHub" : "Continue with GitHub"}
                     </Button>
                   </div>
 

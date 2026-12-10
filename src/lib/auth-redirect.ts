@@ -18,3 +18,38 @@ export function resolvePostAuthRedirect(
 ): string {
   return isSafeRelativeRedirect(redirectParam) ? redirectParam.trim() : fallback;
 }
+
+const POST_AUTH_TARGET_KEY = "axion_post_auth_target";
+
+/**
+ * Remembers where the user wanted to go before a full-page OAuth redirect,
+ * which always returns to the public origin and would otherwise drop the path.
+ */
+export function rememberPostAuthTarget(path: string): void {
+  try {
+    sessionStorage.setItem(POST_AUTH_TARGET_KEY, path);
+  } catch {
+    // Storage unavailable (private mode, quota): the default destination is used.
+  }
+}
+
+/** Reads and clears the remembered destination, rejecting unsafe paths. */
+export function consumePostAuthTarget(): string | null {
+  try {
+    const raw = sessionStorage.getItem(POST_AUTH_TARGET_KEY);
+    if (!raw) return null;
+    sessionStorage.removeItem(POST_AUTH_TARGET_KEY);
+    return isSafeRelativeRedirect(raw) ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Drops a destination that was never needed (sign-in finished in place, or failed). */
+export function clearPostAuthTarget(): void {
+  try {
+    sessionStorage.removeItem(POST_AUTH_TARGET_KEY);
+  } catch {
+    // Nothing to clear when storage is unavailable.
+  }
+}
