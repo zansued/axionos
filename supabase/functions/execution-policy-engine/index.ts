@@ -141,7 +141,8 @@ Deno.serve(async (req) => {
 
         const { error } = await serviceClient.from("execution_policy_profiles")
           .update({ status: "active" })
-          .eq("id", policy_id);
+          .eq("id", policy_id)
+          .eq("organization_id", organization_id);
 
         await serviceClient.from("audit_logs").insert({
           user_id: user.id, action: "execution_policy_activated", category: "learning",
@@ -165,7 +166,8 @@ Deno.serve(async (req) => {
 
         const { error } = await serviceClient.from("execution_policy_profiles")
           .update({ status: "deprecated" })
-          .eq("id", policy_id);
+          .eq("id", policy_id)
+          .eq("organization_id", organization_id);
 
         await serviceClient.from("audit_logs").insert({
           user_id: user.id, action: "execution_policy_deprecated", category: "learning",
@@ -213,7 +215,7 @@ Deno.serve(async (req) => {
                 status: feedback.recommended_status,
                 confidence_score: Math.max(0, Math.min(1, (policyData.confidence_score ?? 0.5) + feedback.confidence_adjustment)),
                 support_count: policyData.support_count + feedback.support_adjustment,
-              }).eq("id", policy_id);
+              }).eq("id", policy_id).eq("organization_id", organization_id);
 
               await serviceClient.from("audit_logs").insert({
                 user_id: user.id, action: "execution_policy_feedback_applied", category: "learning",

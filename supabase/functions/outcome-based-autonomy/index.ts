@@ -608,7 +608,7 @@ Deno.serve(async (req) => {
           .single();
 
         if (existing) {
-          await supabase.from("tenant_regression_profiles").update(row).eq("id", existing.id);
+          await supabase.from("tenant_regression_profiles").update(row).eq("id", existing.id).eq("organization_id", organizationId);
         } else {
           await supabase.from("tenant_regression_profiles").insert(row);
         }

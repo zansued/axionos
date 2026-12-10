@@ -84,7 +84,7 @@ Deno.serve(async (req) => {
         const newStanding = standingMap[ra] || "visible";
         const { data: posture } = await supabase.from("capability_outcome_postures").select("standing, capability_package_id").eq("id", posture_id).single();
 
-        await supabase.from("capability_outcome_postures").update({ standing: newStanding }).eq("id", posture_id);
+        await supabase.from("capability_outcome_postures").update({ standing: newStanding }).eq("id", posture_id).eq("organization_id", organization_id);
         await supabase.from("capability_marketplace_decisions").insert({
           organization_id, capability_package_id: posture?.capability_package_id,
           decision_type: ra, decided_by: user.id, decision_reason: review_notes || "",

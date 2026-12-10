@@ -167,14 +167,14 @@ Deno.serve(async (req) => {
     // ─── REVIEW PROPOSAL ───
     if (action === "review_proposal") {
       if (!body.proposal_id) return errorResponse("proposal_id required", 400);
-      await sc.from("platform_calibration_proposals").update({ status: "reviewed" }).eq("id", body.proposal_id);
+      await sc.from("platform_calibration_proposals").update({ status: "reviewed" }).eq("id", body.proposal_id).eq("organization_id", organization_id);
       return jsonResponse({ success: true });
     }
 
     // ─── REJECT PROPOSAL ───
     if (action === "reject_proposal") {
       if (!body.proposal_id) return errorResponse("proposal_id required", 400);
-      await sc.from("platform_calibration_proposals").update({ status: "rejected" }).eq("id", body.proposal_id);
+      await sc.from("platform_calibration_proposals").update({ status: "rejected" }).eq("id", body.proposal_id).eq("organization_id", organization_id);
       return jsonResponse({ success: true });
     }
 
@@ -204,10 +204,10 @@ Deno.serve(async (req) => {
 
       // Update parameter current_value
       const update = computeParameterUpdate(proposal as any);
-      await sc.from("platform_calibration_parameters").update({ current_value: update.new_value, updated_at: new Date().toISOString() }).eq("parameter_key", update.parameter_key);
+      await sc.from("platform_calibration_parameters").update({ current_value: update.new_value, updated_at: new Date().toISOString() }).eq("parameter_key", update.parameter_key).eq("organization_id", organization_id);
 
       // Mark proposal as applied
-      await sc.from("platform_calibration_proposals").update({ status: "applied" }).eq("id", body.proposal_id);
+      await sc.from("platform_calibration_proposals").update({ status: "applied" }).eq("id", body.proposal_id).eq("organization_id", organization_id);
 
       return jsonResponse({ success: true, application: appRecord, warnings: guardrailResult.warnings });
     }
@@ -228,9 +228,9 @@ Deno.serve(async (req) => {
       });
 
       await sc.from("platform_calibration_rollbacks").insert({ ...rollback, organization_id });
-      await sc.from("platform_calibration_parameters").update({ current_value: app.previous_value, updated_at: new Date().toISOString() }).eq("parameter_key", app.parameter_key);
-      await sc.from("platform_calibration_applications").update({ outcome_status: "rolled_back" }).eq("id", body.application_id);
-      await sc.from("platform_calibration_proposals").update({ status: "rolled_back" }).eq("id", app.proposal_id);
+      await sc.from("platform_calibration_parameters").update({ current_value: app.previous_value, updated_at: new Date().toISOString() }).eq("parameter_key", app.parameter_key).eq("organization_id", organization_id);
+      await sc.from("platform_calibration_applications").update({ outcome_status: "rolled_back" }).eq("id", body.application_id).eq("organization_id", organization_id);
+      await sc.from("platform_calibration_proposals").update({ status: "rolled_back" }).eq("id", app.proposal_id).eq("organization_id", organization_id);
 
       return jsonResponse({ success: true, rollback });
     }

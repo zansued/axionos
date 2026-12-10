@@ -39,7 +39,7 @@ Deno.serve(async (req) => {
         const { benchmark_run_id, organization_id } = body;
 
         // Mark as running
-        await supabase.from("improvement_benchmark_runs").update({ status: "running", started_at: new Date().toISOString() }).eq("id", benchmark_run_id);
+        await supabase.from("improvement_benchmark_runs").update({ status: "running", started_at: new Date().toISOString() }).eq("id", benchmark_run_id).eq("organization_id", organization_id);
 
         // Fetch the run and candidate
         const { data: run } = await supabase.from("improvement_benchmark_runs").select("*, improvement_candidates(*)").eq("id", benchmark_run_id).single();
@@ -84,7 +84,7 @@ Deno.serve(async (req) => {
           risk_posture: riskPosture,
           stability_signal: stabilitySignal,
           recommendation_summary: recommendation,
-        }).eq("id", benchmark_run_id);
+        }).eq("id", benchmark_run_id).eq("organization_id", organization_id);
 
         const { data: updatedRun } = await supabase.from("improvement_benchmark_runs").select("*").eq("id", benchmark_run_id).single();
 
@@ -137,7 +137,7 @@ Deno.serve(async (req) => {
         }).select().single();
         if (error) throw error;
         // Update candidate status
-        await supabase.from("improvement_candidates").update({ review_status: "promoted" }).eq("id", candidate_id);
+        await supabase.from("improvement_candidates").update({ review_status: "promoted" }).eq("id", candidate_id).eq("organization_id", organization_id);
         return new Response(JSON.stringify({ success: true, decision: data }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
       }
 
@@ -152,7 +152,7 @@ Deno.serve(async (req) => {
           audit_metadata: { rejected_at: new Date().toISOString(), rejector: user.id },
         }).select().single();
         if (error) throw error;
-        await supabase.from("improvement_candidates").update({ review_status: "rejected" }).eq("id", candidate_id);
+        await supabase.from("improvement_candidates").update({ review_status: "rejected" }).eq("id", candidate_id).eq("organization_id", organization_id);
         return new Response(JSON.stringify({ success: true, decision: data }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
       }
 
@@ -167,7 +167,7 @@ Deno.serve(async (req) => {
           audit_metadata: { deferred_at: new Date().toISOString() },
         }).select().single();
         if (error) throw error;
-        await supabase.from("improvement_candidates").update({ review_status: "deferred" }).eq("id", candidate_id);
+        await supabase.from("improvement_candidates").update({ review_status: "deferred" }).eq("id", candidate_id).eq("organization_id", organization_id);
         return new Response(JSON.stringify({ success: true, decision: data }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
       }
 
@@ -182,7 +182,7 @@ Deno.serve(async (req) => {
           audit_metadata: { archived_at: new Date().toISOString() },
         }).select().single();
         if (error) throw error;
-        await supabase.from("improvement_candidates").update({ review_status: "archived" }).eq("id", candidate_id);
+        await supabase.from("improvement_candidates").update({ review_status: "archived" }).eq("id", candidate_id).eq("organization_id", organization_id);
         return new Response(JSON.stringify({ success: true, decision: data }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
       }
 

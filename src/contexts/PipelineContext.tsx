@@ -1,5 +1,6 @@
 import { createContext, useContext, useState, useCallback, useEffect, useRef, ReactNode } from "react";
 import { supabase } from "@/integrations/supabase/client";
+import type { Enums } from "@/integrations/supabase/types";
 import { useAuth } from "@/contexts/AuthContext";
 import { useOrg } from "@/contexts/OrgContext";
 import { useToast } from "@/hooks/use-toast";
@@ -34,6 +35,144 @@ interface PipelineContextValue {
   ) => void;
   rollbackToStage: (initiativeId: string, macroKey: string) => Promise<void>;
   markAllRead: () => void;
+}
+
+interface InitiativeExecutionProgress {
+  ci_status?: string;
+  ci_passed?: boolean;
+  ci_run_id?: string | number;
+  last_ci_at?: string;
+  repo_alert?: string;
+  repo_status?: string;
+  deploy_status?: string;
+  deploy_url?: string;
+}
+
+interface RealtimeInitiativeRow {
+  id?: string;
+  stage_status?: string;
+  updated_at?: string;
+  execution_progress?: InitiativeExecutionProgress | null;
+}
+
+interface PipelineStageResult {
+  status?: string;
+  job_id?: string;
+  success?: boolean;
+  opportunities_found?: number;
+  viability_score?: number;
+  demand_level?: string;
+  competition_level?: string;
+  viability_index?: number;
+  validation_score?: number;
+  estimated_adoption?: string;
+  risk_level?: string;
+  pricing_model?: string;
+  tiers_count?: number;
+  score?: number;
+  repairs?: unknown[];
+  passed?: boolean;
+  issues?: unknown[];
+  fixes_applied?: number;
+  prevention_rules_active?: number;
+  stack?: string;
+  files_injected?: number;
+  build_confidence?: number;
+  build_prediction?: boolean;
+  files_generated?: number;
+  validation_passed?: boolean;
+  total_files?: number;
+  total_imports?: number;
+  broken_imports?: number;
+  graph_health_score?: number;
+  total_dependencies?: number;
+  missing_dependencies?: number;
+  deprecated_libraries?: number;
+  dependency_health_score?: number;
+  packages_checked?: number;
+  drift_events?: number;
+  ecosystem_health_score?: number;
+  skipped?: boolean | number;
+  schema_name?: string;
+  creation_method?: string;
+  schema_validated?: boolean;
+  tables_created?: unknown[];
+  rls_enabled?: boolean;
+  bucket_created?: boolean;
+  entities_detected?: number;
+  relationships_detected?: number;
+  attributes_detected?: number;
+  services_generated?: number;
+  total_actions?: number;
+  validation_rules?: number;
+  workflows_count?: number;
+  tables_generated?: number;
+  total_columns?: number;
+  rls_policies?: number;
+  indexes_created?: number;
+  entities_exposed?: number;
+  endpoints_created?: number;
+  rpc_functions?: number;
+  webhooks_created?: number;
+  pages_generated?: number;
+  components_generated?: number;
+  hooks_generated?: number;
+  errors_analyzed?: number;
+  rules_created?: number;
+  rules_updated?: number;
+  architectural_patterns?: number;
+  agents?: unknown[];
+  stories?: unknown[];
+  stories_created?: number;
+  total_subtasks?: number;
+  new_status?: string;
+  previous_status?: string;
+  code_files?: number;
+  batch_incomplete?: boolean;
+  processed_in_batch?: number;
+  fixed?: number;
+  remaining_to_validate?: number;
+  overall_pass?: boolean;
+  artifacts_validated?: number;
+  failed?: number;
+  pending_review?: number;
+  warnings_count?: number;
+  errors_count?: number;
+  files_analyzed?: number;
+  drift_score?: number;
+  files_pushed?: number;
+  files_committed?: number;
+  version?: string;
+  attempt?: number;
+  patches_applied?: number;
+  commit_sha?: string;
+  message?: string;
+  deploy_status?: string;
+  error_message?: string;
+  deploy_url?: string;
+  metrics_collected?: number;
+  users_tracked?: number;
+  events_analyzed?: number;
+  patterns_detected?: number;
+  optimizations_suggested?: number;
+  features_added?: number;
+  modules_removed?: number;
+  patterns_learned?: number;
+  products_managed?: number;
+  improvements_applied?: number;
+  executed?: number;
+  remaining_to_execute?: number;
+  total?: number;
+  [key: string]: unknown;
+}
+
+function getErrorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (error && typeof error === "object" && "message" in error) {
+    const msg = (error as { message?: unknown }).message;
+    if (typeof msg === "string") return msg;
+  }
+  return String(error ?? "");
 }
 
 const PipelineContext = createContext<PipelineContextValue | null>(null);
@@ -132,11 +271,18 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
           filter: `organization_id=eq.${orgId}`,
         },
         (payload) => {
-          const newRow = payload.new as any;
-          const oldRow = payload.old as any;
-          const initiativeId = newRow.id as string;
-          const progress = newRow.execution_progress;
-          const oldProgress = oldRow?.execution_progress;
+          const newRow = (payload.new ?? {}) as RealtimeInitiativeRow;
+          const oldRow = (payload.old ?? {}) as RealtimeInitiativeRow;
+          const initiativeId = typeof newRow.id === "string" ? newRow.id : "";
+          if (!initiativeId) return;
+          const progress =
+            newRow.execution_progress && typeof newRow.execution_progress === "object"
+              ? newRow.execution_progress
+              : undefined;
+          const oldProgress =
+            oldRow.execution_progress && typeof oldRow.execution_progress === "object"
+              ? oldRow.execution_progress
+              : undefined;
 
           // Keep UI live as server-side pipeline-chain-worker advances stage_status
           if (typeof newRow.stage_status === "string") {
@@ -150,7 +296,10 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
           }
 
           // Clear previous CI handled keys when initiative re-enters active execution/validation
-          if (["in_progress", "validating", "repairing_build"].includes(newRow.stage_status)) {
+          if (
+            typeof newRow.stage_status === "string" &&
+            ["in_progress", "validating", "repairing_build"].includes(newRow.stage_status)
+          ) {
             for (const key of Array.from(handledCIRef.current)) {
               if (key.startsWith(`${initiativeId}:`)) {
                 handledCIRef.current.delete(key);
@@ -215,7 +364,7 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
             const lastSeenAlert = seenRepoAlertsRef.current.get(initiativeId);
             if (progress.repo_alert !== lastSeenAlert && progress.repo_alert !== oldProgress?.repo_alert) {
               seenRepoAlertsRef.current.set(initiativeId, progress.repo_alert);
-              const repoStatus = progress.repo_status;
+              const repoStatus = progress.repo_status ?? "";
               const isDestructive = ["deleted", "branch_deleted", "failed"].includes(repoStatus);
               const icon = repoStatus === "deleted" ? "🗑️" :
                 repoStatus === "branch_deleted" ? "⚠️" :
@@ -414,7 +563,7 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
         await supabase
           .from("initiative_jobs")
           .update({
-            status: "failed" as any,
+            status: "failed",
             error: "Auto-cleanup: exceeded max runtime (10min)",
             completed_at: new Date().toISOString(),
           })
@@ -441,8 +590,8 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
 
         // Auto-retry with exponential backoff for timeout/network errors
         const MAX_RETRIES = 2;
-        let rawResult: any = null;
-        let lastError: any = null;
+        let rawResult: PipelineStageResult | null = null;
+        let lastError: unknown = null;
 
         for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
           if (attempt > 0) {
@@ -451,12 +600,12 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
             await new Promise((r) => setTimeout(r, delay));
           }
 
-          const { data, error } = await supabase.functions.invoke(functionName, {
+          const { data, error } = await supabase.functions.invoke<PipelineStageResult>(functionName, {
             body: { ...payload, ...(attempt > 0 ? { retry_attempt: attempt } : {}) },
           });
 
           if (!error) {
-            rawResult = data;
+            rawResult = data && typeof data === "object" ? data : {};
             lastError = null;
             break;
           }
@@ -475,7 +624,7 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
 
           // Non-retryable or last attempt
           let message = msg || "Erro ao executar pipeline";
-          const context = (error as any)?.context;
+          const context = (error as { context?: { json?: () => Promise<{ error?: string }> } }).context;
           if (context && typeof context.json === "function") {
             const errJson = await context.json().catch(() => null);
             if (errJson?.error) message = errJson.error;
@@ -488,8 +637,8 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
         }
 
         // Handle background-processed stages: poll job until completion
-        let result = rawResult;
-        if (result?.status === "processing" && result?.job_id) {
+        let result: PipelineStageResult = rawResult ?? {};
+        if (result.status === "processing" && result.job_id) {
           toast({ title: `⏳ ${stage} em processamento em background...` });
           const jobId = result.job_id;
           const maxPolls = 120; // up to ~4 minutes
@@ -507,7 +656,12 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
             }
             if (!job) continue;
             if (job.status === "success") {
-              result = { success: true, ...(typeof job.outputs === "object" && job.outputs ? job.outputs : {}) };
+              result = {
+                success: true,
+                ...(typeof job.outputs === "object" && job.outputs && !Array.isArray(job.outputs)
+                  ? (job.outputs as PipelineStageResult)
+                  : {}),
+              };
               break;
             }
             if (job.status === "failed") {
@@ -516,7 +670,7 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
             // Still running, continue polling
           }
           // If still processing after max polls, treat as timeout
-          if (result?.status === "processing") {
+          if (result.status === "processing") {
             throw new Error("Background job timed out. Check pipeline status.");
           }
         }
@@ -535,7 +689,7 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
           foundation_scaffold: `Foundation Scaffold: ${result.files_generated || 0} arquivos (${result.stack || "react-vite"}). Build confidence: ${((result.build_confidence || 0) * 100).toFixed(0)}% ${result.validation_passed ? "✅" : "⚠️"}`,
           module_graph_simulation: `Module Graph: ${result.total_files || 0} arquivos, ${result.total_imports || 0} imports, ${result.broken_imports || 0} broken, score ${result.graph_health_score || 0} ${result.passed ? "✅" : "⚠️"}`,
           dependency_intelligence: `Dep Intelligence: ${result.total_dependencies || 0} deps, ${result.missing_dependencies || 0} missing, ${result.deprecated_libraries || 0} deprecated, score ${result.dependency_health_score || 0} ${result.passed ? "✅" : "⚠️"}`,
-          ecosystem_drift: `Ecosystem Drift: ${result.packages_checked || 0} deps, ${result.drift_events || 0} events, score ${result.ecosystem_health_score || 0} ${result.ecosystem_health_score >= 0.75 ? "✅" : "⚠️"}`,
+          ecosystem_drift: `Ecosystem Drift: ${result.packages_checked || 0} deps, ${result.drift_events || 0} events, score ${result.ecosystem_health_score || 0} ${(result.ecosystem_health_score ?? 0) >= 0.75 ? "✅" : "⚠️"}`,
           supabase_schema_bootstrap: result.skipped
             ? `Schema Bootstrap: pulado (sem conexão Supabase)`
             : `Schema Bootstrap: ${result.schema_name || "?"} criado (${result.creation_method || "?"}) ${result.schema_validated ? "✅" : "⚠️"}`,
@@ -619,7 +773,8 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
 
         // Auto-trigger validation after execution completes fully
         if (stage === "execution" && result.success && !result.batch_incomplete) {
-          const producedOrReused = (result.code_files || 0) + (result.skipped || 0);
+          const skippedCount = typeof result.skipped === "number" ? result.skipped : 0;
+          const producedOrReused = (result.code_files || 0) + skippedCount;
           if (producedOrReused <= 0) {
             toast({
               variant: "destructive",
@@ -759,8 +914,8 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
             return;
           }
         }
-      } catch (e: any) {
-        const errMsg = String(e?.message || "");
+      } catch (e: unknown) {
+        const errMsg = getErrorMessage(e);
         const isTimeout =
           errMsg.includes("tempo limite") ||
           errMsg.includes("timed out") ||
@@ -803,8 +958,8 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
           return;
         }
 
-        toast({ variant: "destructive", title: "Erro", description: e.message });
-        addEvent(initiativeId, stage, `❌ Erro em ${stage}: ${e.message?.slice(0, 80)}`);
+        toast({ variant: "destructive", title: "Erro", description: errMsg });
+        addEvent(initiativeId, stage, `❌ Erro em ${stage}: ${errMsg.slice(0, 80)}`);
       } finally {
         // Keep running state intact when an auto-chain/retry timer was scheduled
         if (!willChain) {
@@ -890,13 +1045,13 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
       try {
         const { error } = await supabase
           .from("initiatives")
-          .update({ stage_status: targetStatus } as any)
+          .update({ stage_status: targetStatus as Enums<"initiative_stage_status"> })
           .eq("id", initiativeId);
         if (error) throw error;
         toast({ title: `Pipeline retornado para refazer "${macroKey}" ⟲` });
         queryClient.invalidateQueries({ queryKey: ["initiatives"] });
-      } catch (e: any) {
-        toast({ variant: "destructive", title: "Erro no rollback", description: e.message });
+      } catch (e: unknown) {
+        toast({ variant: "destructive", title: "Erro no rollback", description: getErrorMessage(e) });
       }
     },
     [toast, queryClient, clearScheduledTimer, updateRunning]

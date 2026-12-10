@@ -216,7 +216,8 @@ Deno.serve(async (req) => {
 
       await sc.from("discovery_architecture_recommendations")
         .update({ status: result.new_recommendation_status })
-        .eq("id", body.recommendation_id);
+        .eq("id", body.recommendation_id)
+        .eq("organization_id", organization_id);
 
       return jsonResponse({ success: true, new_status: result.new_recommendation_status });
     }

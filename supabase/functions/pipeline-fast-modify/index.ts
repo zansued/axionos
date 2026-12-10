@@ -2,6 +2,7 @@ import { bootstrapPipeline } from "../_shared/pipeline-bootstrap.ts";
 import { jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { callAI } from "../_shared/ai-client.ts";
 import { pipelineLog, createJob, completeJob, failJob } from "../_shared/pipeline-helpers.ts";
+import { decryptSecret } from "../_shared/token-crypto.ts";
 
 Deno.serve(async (req) => {
   const result = await bootstrapPipeline(req, "pipeline-fast-modify", {
@@ -56,9 +57,10 @@ Return ONLY the complete modified file content. Do not add explanations, markdow
     const { data: gitConns } = await serviceClient.from("git_connections")
       .select("*").eq("organization_id", ctx.organizationId).eq("status", "active").limit(1);
     const gitConn = gitConns?.[0];
+    const githubToken = await decryptSecret(gitConn?.github_token);
 
-    if (gitConn?.github_token) {
-      const ghHeaders = { Authorization: `Bearer ${gitConn.github_token}`, Accept: "application/vnd.github.v3+json", "Content-Type": "application/json" };
+    if (gitConn && githubToken) {
+      const ghHeaders = { Authorization: `Bearer ${githubToken}`, Accept: "application/vnd.github.v3+json", "Content-Type": "application/json" };
       const GITHUB_API = "https://api.github.com";
       const branchName = `fix/${initiative.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40)}-patch`;
       const baseBranch = gitConn.default_branch || "main";

@@ -23,10 +23,12 @@ Deno.serve(async (req) => {
     const isPreview = !initiative_id || initiative_id === "preview";
     const effectiveInitiativeId = isPreview ? "preview" : initiative_id;
 
+    let resolvedOrgId: string | undefined;
     if (isPreview) {
       if (organization_id !== undefined && organization_id !== null && organization_id !== "") {
         const denied = await requireOrgMembership(serviceClient, user.id, organization_id, { req });
         if (denied) return denied;
+        resolvedOrgId = organization_id;
       }
     } else {
       const membership = await requireInitiativeMembership(serviceClient, user.id, initiative_id, {
@@ -34,6 +36,7 @@ Deno.serve(async (req) => {
         req,
       });
       if (membership instanceof Response) return membership;
+      resolvedOrgId = membership.organizationId;
     }
 
     // Run AI simulation
@@ -94,7 +97,7 @@ Deno.serve(async (req) => {
     }
 
     // Persist simulation report to initiative (skip during pre-creation preview)
-    if (!isPreview) {
+    if (!isPreview && resolvedOrgId) {
       const { error: updateError } = await serviceClient
         .from("initiatives")
         .update({
@@ -107,7 +110,8 @@ Deno.serve(async (req) => {
           estimated_time_max: simulation.estimated_time_minutes.max,
           recommended_generation_depth: simulation.recommended_generation_depth,
         })
-        .eq("id", initiative_id);
+        .eq("id", initiative_id)
+        .eq("organization_id", resolvedOrgId);
 
       if (updateError) {
         console.error("[simulation] Update error:", updateError);

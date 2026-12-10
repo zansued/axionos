@@ -51,7 +51,7 @@ Deno.serve(async (req) => {
         previous_status: artifact.status, new_status: "pending_review",
         comment: `Limite de ${MAX_REWORK_ITERATIONS} retrabalhos atingido. Escalado para revisão humana.`,
       });
-      await serviceClient.from("agent_outputs").update({ status: "pending_review" }).eq("id", artifactId);
+      await serviceClient.from("agent_outputs").update({ status: "pending_review" }).eq("id", artifactId).eq("organization_id", artifact.organization_id);
       return jsonResponse({ success: true, escalated: true, message: `Limite de retrabalhos (${MAX_REWORK_ITERATIONS}) atingido.` });
     }
 
@@ -107,7 +107,7 @@ Deno.serve(async (req) => {
       model_used: result.model,
       status: autoMode ? "draft" : "pending_review",
       updated_at: new Date().toISOString(),
-    }).eq("id", artifactId);
+    }).eq("id", artifactId).eq("organization_id", artifact.organization_id);
 
     if (artifact.subtask_id) {
       await serviceClient.from("story_subtasks").update({
@@ -147,7 +147,7 @@ Deno.serve(async (req) => {
           const analyzeData = await analyzeResp.json();
           reanalysis = analyzeData.analysis;
           if (reanalysis?.verdict === "approve") {
-            await serviceClient.from("agent_outputs").update({ status: "approved" }).eq("id", artifactId);
+            await serviceClient.from("agent_outputs").update({ status: "approved" }).eq("id", artifactId).eq("organization_id", artifact.organization_id);
             await serviceClient.from("artifact_reviews").insert({
               output_id: artifactId, reviewer_id: user.id, action: "auto_approved",
               previous_status: "draft", new_status: "approved",

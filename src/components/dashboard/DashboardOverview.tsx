@@ -26,8 +26,8 @@ function StatusDot({ status }: { status: "healthy" | "warning" | "critical" | "i
   };
   return (
     <span className="relative flex h-2 w-2">
-      {status === "healthy" && (
-        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-success opacity-50" />
+      {status !== "idle" && (
+        <span className={`absolute inline-flex h-full w-full animate-ping rounded-full ${colors[status]} opacity-50`} />
       )}
       <span className={`relative inline-flex h-2 w-2 rounded-full ${colors[status]}`} />
     </span>
@@ -120,13 +120,49 @@ function MetricCard({
 }
 
 export function SystemStatusBar() {
-  const { getMetric } = useResolvedMetrics();
+  const { getMetric, healthStatus, healthLoading } = useResolvedMetrics();
   const uptime = getMetric("system_uptime");
   const latency = getMetric("system_latency");
   const incident = getMetric("last_incident");
 
-  const hasExternalTelemetry =
-    uptime !== undefined && uptime.value !== "—" && uptime.source !== "mock";
+  const hasLiveHealth =
+    healthStatus !== "idle" &&
+    uptime !== undefined &&
+    uptime.value !== "—" &&
+    uptime.source !== "mock";
+
+  const activeStatus = hasLiveHealth ? healthStatus : "idle";
+
+  const statusMeta = {
+    healthy: {
+      headline: "Sistema Operacional",
+      badge: "Sistema Operacional",
+      badgeClass: "text-[10px] border-success/30 text-success",
+      tooltip: "Probe ativo em /functions/v1/health-check: edge e banco de dados operacionais.",
+    },
+    warning: {
+      headline: "Degradado",
+      badge: "Degradado",
+      badgeClass: "text-[10px] border-warning/30 text-warning",
+      tooltip: "Probe /functions/v1/health-check detectou degradação parcial nos serviços da plataforma.",
+    },
+    critical: {
+      headline: "Indisponível",
+      badge: "Indisponível",
+      badgeClass: "text-[10px] border-destructive/30 text-destructive",
+      tooltip: "Probe /functions/v1/health-check reportou falha de disponibilidade.",
+    },
+    idle: {
+      headline: healthLoading ? "Verificando..." : "Status indisponível",
+      badge: healthLoading ? "Verificando..." : "Health-check indisponível",
+      badgeClass: "text-[10px] border-border/60 text-muted-foreground font-normal cursor-help",
+      tooltip: healthLoading
+        ? "Verificando disponibilidade e latência em /functions/v1/health-check..."
+        : "Não foi possível consultar /functions/v1/health-check. As métricas de pipeline abaixo refletem jobs reais da organização.",
+    },
+  } as const;
+
+  const meta = statusMeta[activeStatus];
 
   return (
     <motion.div variants={item}>
@@ -135,37 +171,29 @@ export function SystemStatusBar() {
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-4 sm:gap-6">
               <div className="flex items-center gap-2">
-                <StatusDot status={hasExternalTelemetry ? "healthy" : "idle"} />
-                <span className="text-xs font-medium">
-                  {hasExternalTelemetry ? "System Operational" : "Pipeline Telemetry"}
-                </span>
+                <StatusDot status={activeStatus} />
+                <span className="text-xs font-medium">{meta.headline}</span>
               </div>
               <Separator orientation="vertical" className="hidden sm:block h-4" />
               <div className="flex flex-wrap items-center gap-4 text-xs text-muted-foreground">
-                <span>Uptime: {uptime?.value ?? "—"}</span>
+                <span>Status: {uptime?.value ?? "—"}</span>
                 <span>Latency: {latency?.value ?? "—"}</span>
                 <span>Last incident: {incident?.value ?? "—"}</span>
               </div>
             </div>
             <div className="flex items-center gap-2">
-              {hasExternalTelemetry ? (
-                <Badge variant="outline" className="text-[10px] border-success/30 text-success">
-                  All Systems Normal
-                </Badge>
-              ) : (
-                <TooltipProvider>
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <Badge variant="outline" className="text-[10px] border-border/60 text-muted-foreground font-normal cursor-help">
-                        Telemetria externa não conectada
-                      </Badge>
-                    </TooltipTrigger>
-                    <TooltipContent side="top" className="max-w-[240px] text-xs">
-                      {uptime?.explanation || "External runtime monitor is not yet connected. Pipeline metrics below reflect real organization jobs."}
-                    </TooltipContent>
-                  </Tooltip>
-                </TooltipProvider>
-              )}
+              <TooltipProvider>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Badge variant="outline" className={meta.badgeClass}>
+                      {meta.badge}
+                    </Badge>
+                  </TooltipTrigger>
+                  <TooltipContent side="top" className="max-w-[260px] text-xs">
+                    {meta.tooltip}
+                  </TooltipContent>
+                </Tooltip>
+              </TooltipProvider>
             </div>
           </div>
         </CardContent>

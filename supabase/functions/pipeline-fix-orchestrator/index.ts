@@ -6,6 +6,7 @@ import { callAI } from "../_shared/ai-client.ts";
 import { pipelineLog, createJob, completeJob, failJob } from "../_shared/pipeline-helpers.ts";
 import { getNodeByPath, getNodeDependencies, getNodeDependents, generateBrainContext, recordError, upsertPreventionRule } from "../_shared/brain-helpers.ts";
 import type { PipelineContext } from "../_shared/pipeline-helpers.ts";
+import { decryptSecret } from "../_shared/token-crypto.ts";
 
 /**
  * Fix Orchestrator — CI-Triggered Fix Swarm
@@ -98,7 +99,7 @@ Deno.serve(async (req) => {
         .order("updated_at", { ascending: false }).limit(1);
       const conn = gitConns?.[0];
       if (conn) {
-        resolvedToken = resolvedToken || conn.github_token;
+        resolvedToken = resolvedToken || (await decryptSecret(conn.github_token));
         resolvedOwner = resolvedOwner || conn.repo_owner;
         resolvedRepo = resolvedRepo || conn.repo_name;
         resolvedBranch = base_branch || conn.default_branch || "main";

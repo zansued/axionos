@@ -179,14 +179,14 @@ Deno.serve(async (req) => {
     // ─── REVIEW ACTION ───
     if (action === "review_action") {
       if (!body.action_id) return errorResponse("action_id required", 400);
-      await sc.from("platform_stabilization_actions").update({ status: "reviewed" }).eq("id", body.action_id);
+      await sc.from("platform_stabilization_actions").update({ status: "reviewed" }).eq("id", body.action_id).eq("organization_id", organization_id);
       return jsonResponse({ success: true });
     }
 
     // ─── REJECT ACTION ───
     if (action === "reject_action") {
       if (!body.action_id) return errorResponse("action_id required", 400);
-      await sc.from("platform_stabilization_actions").update({ status: "rejected" }).eq("id", body.action_id);
+      await sc.from("platform_stabilization_actions").update({ status: "rejected" }).eq("id", body.action_id).eq("organization_id", organization_id);
       return jsonResponse({ success: true });
     }
 
@@ -197,7 +197,7 @@ Deno.serve(async (req) => {
       if (!act) return errorResponse("Action not found", 404);
       if (act.status !== "open" && act.status !== "reviewed") return errorResponse("Action not in applicable state", 400);
 
-      await sc.from("platform_stabilization_actions").update({ status: "applied" }).eq("id", body.action_id);
+      await sc.from("platform_stabilization_actions").update({ status: "applied" }).eq("id", body.action_id).eq("organization_id", organization_id);
       return jsonResponse({ success: true, applied: act });
     }
 
@@ -215,7 +215,7 @@ Deno.serve(async (req) => {
       });
 
       await sc.from("platform_stabilization_rollbacks").insert({ ...rollback, organization_id });
-      await sc.from("platform_stabilization_actions").update({ status: "rolled_back" }).eq("id", body.action_id);
+      await sc.from("platform_stabilization_actions").update({ status: "rolled_back" }).eq("id", body.action_id).eq("organization_id", organization_id);
 
       return jsonResponse({ success: true, rollback });
     }

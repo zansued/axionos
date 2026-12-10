@@ -138,7 +138,8 @@ Deno.serve(async (req) => {
           await serviceClient
             .from("learning_candidates")
             .update({ review_status: "quarantined", evaluation_status: "security_review_required" })
-            .eq("id", candidate_id);
+            .eq("id", candidate_id)
+            .eq("organization_id", orgId);
         }
 
         return jsonResponse({ assessment: result, assessment_id: assessment?.id }, 200, req);
@@ -197,7 +198,8 @@ Deno.serve(async (req) => {
             await serviceClient
               .from("learning_candidates")
               .update({ review_status: "quarantined", evaluation_status: "security_review_required" })
-              .eq("id", c.id);
+              .eq("id", c.id)
+              .eq("organization_id", orgId);
             quarantined++;
           } else if (result.poisoning_risk_score > 0) {
             flagged++;

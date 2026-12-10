@@ -133,7 +133,7 @@ Deno.serve(async (req) => {
 
         if (!guardrailResult.allowed) {
           await sc.from("architecture_change_proposals")
-            .update({ status: "rejected" }).eq("id", proposal.id);
+            .update({ status: "rejected" }).eq("id", proposal.id).eq("organization_id", organization_id);
           continue;
         }
 
@@ -180,7 +180,7 @@ Deno.serve(async (req) => {
 
         if (!error) {
           await sc.from("architecture_change_proposals")
-            .update({ status: "simulated" }).eq("id", proposal.id);
+            .update({ status: "simulated" }).eq("id", proposal.id).eq("organization_id", organization_id);
           simulated++;
         }
       }
@@ -264,7 +264,7 @@ Deno.serve(async (req) => {
       if (reviewErr) return errorResponse(reviewErr.message, 500);
 
       await sc.from("architecture_simulation_outcomes")
-        .update({ status: result.new_outcome_status }).eq("id", body.simulation_outcome_id);
+        .update({ status: result.new_outcome_status }).eq("id", body.simulation_outcome_id).eq("organization_id", organization_id);
 
       return jsonResponse({ success: true, new_status: result.new_outcome_status });
     }
@@ -346,7 +346,7 @@ Deno.serve(async (req) => {
         });
 
         await sc.from("architecture_change_proposals")
-          .update({ status: "rejected" }).eq("id", proposal.id);
+          .update({ status: "rejected" }).eq("id", proposal.id).eq("organization_id", organization_id);
 
         return jsonResponse({
           success: false,
@@ -402,7 +402,7 @@ Deno.serve(async (req) => {
       }
 
       await sc.from("architecture_change_proposals")
-        .update({ status: "simulated" }).eq("id", proposal.id);
+        .update({ status: "simulated" }).eq("id", proposal.id).eq("organization_id", organization_id);
 
       // 4. Write audit: simulation completed
       await sc.from("action_audit_events").insert({

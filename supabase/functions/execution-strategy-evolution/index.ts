@@ -95,7 +95,7 @@ Deno.serve(async (req) => {
         const { variantId, decision } = body;
         if (!variantId || !decision) return errorResponse("variantId and decision required", 400);
         const newStatus = decision === "approve" ? "approved" : "rejected";
-        await supabase.from("execution_strategy_variants").update({ status: newStatus }).eq("id", variantId);
+        await supabase.from("execution_strategy_variants").update({ status: newStatus }).eq("id", variantId).eq("organization_id", organizationId);
         return jsonResponse({ success: true, status: newStatus });
       }
 
@@ -116,24 +116,24 @@ Deno.serve(async (req) => {
           assignment_mode: family?.rollout_mode === "bounded_experiment" ? "bounded_experiment" : "manual",
           status: "active",
         }).select().single();
-        await supabase.from("execution_strategy_variants").update({ status: "active_experiment" }).eq("id", variantId);
+        await supabase.from("execution_strategy_variants").update({ status: "active_experiment" }).eq("id", variantId).eq("organization_id", organizationId);
         return jsonResponse({ success: true, experiment: exp });
       }
 
       case "stop_experiment": {
         const { experimentId } = body;
         if (!experimentId) return errorResponse("experimentId required", 400);
-        await supabase.from("execution_strategy_experiments").update({ status: "completed" }).eq("id", experimentId);
+        await supabase.from("execution_strategy_experiments").update({ status: "completed" }).eq("id", experimentId).eq("organization_id", organizationId);
         return jsonResponse({ success: true });
       }
 
       case "rollback_variant": {
         const { variantId } = body;
         if (!variantId) return errorResponse("variantId required", 400);
-        await supabase.from("execution_strategy_variants").update({ status: "rolled_back" }).eq("id", variantId);
+        await supabase.from("execution_strategy_variants").update({ status: "rolled_back" }).eq("id", variantId).eq("organization_id", organizationId);
         const { data: exps } = await supabase.from("execution_strategy_experiments").select("id").eq("strategy_variant_id", variantId).in("status", ["active", "paused"]);
         for (const exp of (exps || [])) {
-          await supabase.from("execution_strategy_experiments").update({ status: "rolled_back" }).eq("id", exp.id);
+          await supabase.from("execution_strategy_experiments").update({ status: "rolled_back" }).eq("id", exp.id).eq("organization_id", organizationId);
         }
         return jsonResponse({ success: true });
       }

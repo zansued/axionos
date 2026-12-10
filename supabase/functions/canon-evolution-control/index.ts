@@ -68,7 +68,7 @@ Deno.serve(async (req) => {
         await supabase.from("external_knowledge_sources").update({
           reliability_score: assessment.score, last_evaluated_at: new Date().toISOString(),
           evaluation_notes: assessment.explanation,
-        }).eq("id", params.sourceId);
+        }).eq("id", params.sourceId).eq("organization_id", organizationId);
         return json({ source, assessment });
       }
 
@@ -84,7 +84,7 @@ Deno.serve(async (req) => {
           existing_entries: entries || [],
         });
         if (result.has_conflicts) {
-          await supabase.from("external_knowledge_candidates").update({ conflict_with_existing_canon: true }).eq("id", params.candidateId);
+          await supabase.from("external_knowledge_candidates").update({ conflict_with_existing_canon: true }).eq("id", params.candidateId).eq("organization_id", organizationId);
           for (const c of result.conflicts) {
             await supabase.from("canon_external_conflicts").insert({
               organization_id: organizationId, candidate_id: params.candidateId,
@@ -120,7 +120,7 @@ Deno.serve(async (req) => {
         if (!result.allowed) return json({ error: result.reason }, 400);
         await supabase.from("canon_evolution_proposals").update({
           status: params.target_status, decision_notes: params.notes || "", updated_at: new Date().toISOString(),
-        }).eq("id", params.proposalId);
+        }).eq("id", params.proposalId).eq("organization_id", organizationId);
         await supabase.from("canon_evolution_audit").insert({
           organization_id: organizationId, event_type: "proposal_status_changed",
           target_type: "canon_evolution_proposal", target_id: params.proposalId,
@@ -166,7 +166,7 @@ Deno.serve(async (req) => {
 
         await supabase.from("external_knowledge_candidates").update({
           promotion_status: decision.recommendation === "promote" ? "promoted" : decision.recommendation,
-        }).eq("id", params.candidateId);
+        }).eq("id", params.candidateId).eq("organization_id", organizationId);
 
         return json({ decision, record });
       }
@@ -174,7 +174,7 @@ Deno.serve(async (req) => {
       case "reject_candidate": {
         await supabase.from("external_knowledge_candidates").update({
           promotion_status: "rejected", rejection_reason: params.reason || "",
-        }).eq("id", params.candidateId);
+        }).eq("id", params.candidateId).eq("organization_id", organizationId);
         await supabase.from("canon_evolution_audit").insert({
           organization_id: organizationId, event_type: "candidate_rejected",
           target_type: "external_knowledge_candidate", target_id: params.candidateId,

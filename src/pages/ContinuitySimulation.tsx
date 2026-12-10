@@ -65,11 +65,13 @@ export default function ContinuitySimulation() {
   async function createScenario(values: Record<string, string>) {
     if (!orgId) return;
     const { error } = await supabase.from("simulation_scenarios").insert({
-      organization_id: orgId, scenario_name: values.scenario_name,
+      organization_id: orgId,
+      scenario_name: values.scenario_name,
       scenario_code: values.scenario_name.toLowerCase().replace(/\s+/g, "_").slice(0, 30),
       scenario_type: values.scenario_type || "regulatory_shift",
-      description: values.description || "", severity_level: values.severity_level || "medium",
-      active: true, scenario_params: {},
+      scenario_summary: values.description || "",
+      stress_factors: values.severity_level ? { severity_level: values.severity_level } : {},
+      active: true,
     });
     if (error) toast.error(error.message);
     else { toast.success("Scenario created"); refreshAll(); }

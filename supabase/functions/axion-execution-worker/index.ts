@@ -22,6 +22,7 @@
 import type { SupabaseClient } from "npm:@supabase/supabase-js@2";
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { requireWebhookOrServiceRole } from "../_shared/auth.ts";
+import { decryptSecret } from "../_shared/token-crypto.ts";
 
 const GITHUB_API = "https://api.github.com";
 
@@ -279,7 +280,8 @@ Deno.serve(async (req) => {
       .limit(1);
 
     const conn = gitConns?.[0];
-    if (!conn?.github_token) {
+    const githubToken = await decryptSecret(conn?.github_token);
+    if (!conn || !githubToken) {
       // No GitHub connection — mark as failed
       for (const action of governedActions) {
         await supabaseClient
@@ -310,7 +312,7 @@ Deno.serve(async (req) => {
     }
 
     const ghHeaders = {
-      Authorization: `Bearer ${conn.github_token}`,
+      Authorization: `Bearer ${githubToken}`,
       Accept: "application/vnd.github.v3+json",
       "Content-Type": "application/json",
     };

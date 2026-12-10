@@ -69,7 +69,7 @@ Deno.serve(async (req) => {
         // Revert to ready_to_publish
         const tr = validateTransition("ready_to_publish", status);
         // Reverse: we set it BACK
-        await serviceClient.from("initiatives").update({ stage_status: "ready_to_publish" }).eq("id", init.id);
+        await serviceClient.from("initiatives").update({ stage_status: "ready_to_publish" }).eq("id", init.id).eq("organization_id", init.organization_id);
         fixes.push({ id: init.id, action: "reverted_to_ready_to_publish", reason: "published without repo_url" });
       }
     }
@@ -78,7 +78,7 @@ Deno.serve(async (req) => {
     if (progress?.percent === 100 && status === "in_progress") {
       issues.push(`execution_progress is 100% but stage_status is still "in_progress"`);
       if (mode === "fix") {
-        await serviceClient.from("initiatives").update({ stage_status: "validating" }).eq("id", init.id);
+        await serviceClient.from("initiatives").update({ stage_status: "validating" }).eq("id", init.id).eq("organization_id", init.organization_id);
         fixes.push({ id: init.id, action: "advanced_to_validating", reason: "progress 100% stuck in in_progress" });
       }
     }

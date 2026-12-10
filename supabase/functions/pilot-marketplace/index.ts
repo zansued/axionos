@@ -98,7 +98,7 @@ Deno.serve(async (req) => {
 
         const statusMap: Record<string, string> = { approved: "approved", rejected: "rejected", suspended: "suspended", needs_changes: "under_review" };
         if (statusMap[ra]) {
-          await supabase.from("pilot_capability_submissions").update({ submission_status: statusMap[ra] }).eq("id", submission_id);
+          await supabase.from("pilot_capability_submissions").update({ submission_status: statusMap[ra] }).eq("id", submission_id).eq("organization_id", organization_id);
         }
 
         if (ra === "approved") {

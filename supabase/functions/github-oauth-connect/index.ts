@@ -1,11 +1,20 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
 import {
   handleCors,
   jsonResponse,
   errorResponse,
   notFoundOrForbiddenResponse,
 } from "../_shared/cors.ts";
-import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
+import {
+  authenticateWithRateLimit,
+  requireCronOrServiceRole,
+  requireOrgMembership,
+} from "../_shared/auth.ts";
+import {
+  encryptSecret,
+  decryptSecret,
+  isEncryptedSecret,
+} from "../_shared/token-crypto.ts";
 import {
   assertGitHubApiUrl,
   isValidGitHubSegment,
@@ -515,6 +524,17 @@ async function handleOAuthCallback(req: Request): Promise<Response> {
     : undefined;
   const rowToUpdate = existingActive ?? existingInactiveSlot;
 
+  let storedToken: string;
+  try {
+    storedToken = await encryptSecret(accessToken);
+  } catch (encErr) {
+    console.error("Failed to encrypt GitHub OAuth token:", encErr);
+    return redirectToConnections(origin, {
+      github: "error",
+      reason: "server_config_error",
+    });
+  }
+
   let savedConnectionId: string | null = null;
   let persistenceMode: "updated" | "created" = "created";
 
@@ -526,7 +546,7 @@ async function handleOAuthCallback(req: Request): Promise<Response> {
         connected_by: user_id,
         provider: "github",
         default_branch: rowToUpdate.default_branch || "main",
-        github_token: accessToken,
+        github_token: storedToken,
         status: "active",
       })
       .eq("id", rowToUpdate.id)
@@ -553,7 +573,7 @@ async function handleOAuthCallback(req: Request): Promise<Response> {
         repo_owner: login,
         repo_name: "",
         default_branch: "main",
-        github_token: accessToken,
+        github_token: storedToken,
         status: "active",
       })
       .select("id")
@@ -585,6 +605,7 @@ async function handleOAuthCallback(req: Request): Promise<Response> {
         repo_owner: login,
         workspace_id,
         mode: persistenceMode,
+        encrypted: isEncryptedSecret(storedToken),
       },
     });
   } catch (auditErr) {
@@ -595,6 +616,89 @@ async function handleOAuthCallback(req: Request): Promise<Response> {
     github: "connected",
     account: login,
   });
+}
+
+function isValidBranchName(branch: string): boolean {
+  return branch.length > 0 && branch.length <= 255 && !/[\s\r\n\0]/.test(branch);
+}
+
+async function handleEncryptExisting(
+  serviceClient: SupabaseClient,
+  req: Request
+): Promise<Response> {
+  const encryptionKey = Deno.env.get("TOKEN_ENCRYPTION_KEY")?.trim() || "";
+  if (!encryptionKey) {
+    return errorResponse(
+      "TOKEN_ENCRYPTION_KEY is not configured. Configure TOKEN_ENCRYPTION_KEY in Secrets before encrypting existing tokens.",
+      422,
+      req
+    );
+  }
+
+  const pageSize = 500;
+  let offset = 0;
+  let scanned = 0;
+  let encryptedCount = 0;
+  let alreadyEncrypted = 0;
+
+  while (true) {
+    const { data: rows, error: scanErr } = await serviceClient
+      .from("git_connections")
+      .select("id, github_token")
+      .not("github_token", "is", null)
+      .order("id", { ascending: true })
+      .range(offset, offset + pageSize - 1);
+
+    if (scanErr) {
+      console.error("Failed to scan git_connections for encryption:", scanErr);
+      return errorResponse("Failed to scan git_connections", 500, req);
+    }
+
+    const batch = (rows ?? []) as Array<{ id: string; github_token: string | null }>;
+    if (batch.length === 0) break;
+
+    for (const row of batch) {
+      if (typeof row.github_token !== "string") continue;
+      scanned++;
+      if (isEncryptedSecret(row.github_token)) {
+        alreadyEncrypted++;
+        continue;
+      }
+
+      const trimmed = row.github_token.trim();
+      if (!trimmed) continue;
+
+      const ciphertext = await encryptSecret(trimmed);
+      if (!isEncryptedSecret(ciphertext)) {
+        return errorResponse("Failed to encrypt git_connection token", 500, req);
+      }
+
+      const { error: updErr } = await serviceClient
+        .from("git_connections")
+        .update({ github_token: ciphertext })
+        .eq("id", row.id);
+
+      if (updErr) {
+        console.error("Failed to persist encrypted git_connection:", row.id, updErr);
+        return errorResponse("Failed to persist encrypted token", 500, req);
+      }
+
+      encryptedCount++;
+    }
+
+    if (batch.length < pageSize) break;
+    offset += pageSize;
+  }
+
+  return jsonResponse(
+    {
+      scanned,
+      encrypted_count: encryptedCount,
+      already_encrypted: alreadyEncrypted,
+    },
+    200,
+    req
+  );
 }
 
 Deno.serve(async (req) => {
@@ -611,7 +715,31 @@ Deno.serve(async (req) => {
 
   try {
     const auth = await authenticateWithRateLimit(req, "github-oauth-connect");
-    if (auth instanceof Response) return auth;
+    if (auth instanceof Response) {
+      const cronAuth = requireCronOrServiceRole(req);
+      if (cronAuth instanceof Response) {
+        return auth;
+      }
+
+      let rawCronBody: unknown;
+      try {
+        rawCronBody = await req.json();
+      } catch {
+        return errorResponse("Invalid JSON body", 400, req);
+      }
+
+      if (!rawCronBody || typeof rawCronBody !== "object") {
+        return errorResponse("Invalid request payload", 400, req);
+      }
+
+      const cronBody = rawCronBody as Record<string, unknown>;
+      const cronAction = typeof cronBody.action === "string" ? cronBody.action.trim() : "";
+      if (cronAction === "encrypt_existing") {
+        return await handleEncryptExisting(cronAuth.serviceClient, req);
+      }
+
+      return errorResponse("Unauthorized", 401, req);
+    }
     const { user, serviceClient } = auth;
 
     let rawBody: unknown;
@@ -741,8 +869,20 @@ Deno.serve(async (req) => {
         return notFoundOrForbiddenResponse("Git connection", req);
       }
 
-      const githubToken =
+      const rawToken =
         typeof conn.github_token === "string" ? conn.github_token.trim() : "";
+      let decryptedToken: string | null = null;
+      try {
+        decryptedToken = await decryptSecret(rawToken);
+      } catch (decErr) {
+        console.error("Failed to decrypt GitHub token for list_targets:", decErr);
+        return errorResponse(
+          "Não foi possível descriptografar o token GitHub no servidor",
+          500,
+          req
+        );
+      }
+      const githubToken = decryptedToken?.trim() || "";
       if (!githubToken) {
         return errorResponse("Git connection does not have a configured token", 400, req);
       }
@@ -814,6 +954,263 @@ Deno.serve(async (req) => {
       }
 
       return jsonResponse({ user_login: userLogin, targets }, 200, req);
+    }
+
+    if (action === "save_pat") {
+      const organizationId =
+        typeof body.organization_id === "string" ? body.organization_id.trim() : "";
+
+      const denied = await requireOrgMembership(serviceClient, user.id, organizationId, {
+        allowedRoles: ["owner", "admin", "editor"],
+        req,
+      });
+      if (denied) return denied;
+
+      const hasConnectionId =
+        body.connection_id !== undefined &&
+        body.connection_id !== null &&
+        String(body.connection_id).trim() !== "";
+      const connectionId =
+        typeof body.connection_id === "string" ? body.connection_id.trim() : "";
+      if (hasConnectionId && !isValidUuid(connectionId)) {
+        return errorResponse("Valid connection_id is required", 400, req);
+      }
+
+      const hasWorkspaceId =
+        body.workspace_id !== undefined &&
+        body.workspace_id !== null &&
+        String(body.workspace_id).trim() !== "";
+      const workspaceId =
+        typeof body.workspace_id === "string" ? body.workspace_id.trim() : "";
+
+      if (!hasConnectionId || hasWorkspaceId) {
+        if (!isValidUuid(workspaceId)) {
+          return errorResponse("Valid workspace_id is required", 400, req);
+        }
+        const { data: workspace, error: wsErr } = await serviceClient
+          .from("workspaces")
+          .select("id")
+          .eq("id", workspaceId)
+          .eq("organization_id", organizationId)
+          .maybeSingle();
+
+        if (wsErr || !workspace) {
+          return notFoundOrForbiddenResponse("Workspace", req);
+        }
+      }
+
+      const hasRepoOwner =
+        body.repo_owner !== undefined &&
+        body.repo_owner !== null &&
+        String(body.repo_owner).trim() !== "";
+      const repoOwner =
+        typeof body.repo_owner === "string" ? body.repo_owner.trim() : "";
+      if (!hasConnectionId || hasRepoOwner) {
+        if (!isValidGitHubSegment(repoOwner)) {
+          return errorResponse("Valid repo_owner is required", 400, req);
+        }
+      }
+
+      const hasRepoName = body.repo_name !== undefined && body.repo_name !== null;
+      if (hasRepoName && typeof body.repo_name !== "string") {
+        return errorResponse("Invalid repo_name", 400, req);
+      }
+      const repoName = typeof body.repo_name === "string" ? body.repo_name.trim() : "";
+      if (repoName !== "" && !isValidGitHubSegment(repoName)) {
+        return errorResponse("Invalid repo_name", 400, req);
+      }
+
+      const hasDefaultBranch =
+        body.default_branch !== undefined &&
+        body.default_branch !== null &&
+        String(body.default_branch).trim() !== "";
+      if (hasDefaultBranch && typeof body.default_branch !== "string") {
+        return errorResponse("Invalid default_branch", 400, req);
+      }
+      const defaultBranch = hasDefaultBranch
+        ? (body.default_branch as string).trim()
+        : "main";
+      if (!isValidBranchName(defaultBranch)) {
+        return errorResponse("Invalid default_branch", 400, req);
+      }
+
+      if (
+        body.github_token !== undefined &&
+        body.github_token !== null &&
+        typeof body.github_token !== "string"
+      ) {
+        return errorResponse("Invalid github_token", 400, req);
+      }
+      const trimmedToken =
+        typeof body.github_token === "string" ? body.github_token.trim() : "";
+      if (trimmedToken.length > 4096) {
+        return errorResponse("Invalid github_token length", 400, req);
+      }
+
+      let encryptedToken: string | null = null;
+      if (trimmedToken.length > 0) {
+        encryptedToken = await encryptSecret(trimmedToken);
+      }
+
+      let savedId: string;
+      let savedWorkspaceId = workspaceId;
+      let savedRepoOwner = repoOwner;
+      let savedRepoName = repoName;
+      let finalHasToken = Boolean(encryptedToken);
+      let finalEncrypted = isEncryptedSecret(encryptedToken);
+
+      if (hasConnectionId) {
+        const updatePayload: Record<string, unknown> = {
+          connected_by: user.id,
+          provider: "github",
+          status: "active",
+        };
+        if (encryptedToken !== null) {
+          updatePayload.github_token = encryptedToken;
+        }
+        if (hasRepoOwner) {
+          updatePayload.repo_owner = repoOwner;
+        }
+        if (hasRepoName) {
+          updatePayload.repo_name = repoName;
+        }
+        if (hasDefaultBranch) {
+          updatePayload.default_branch = defaultBranch;
+        }
+        if (hasWorkspaceId) {
+          updatePayload.workspace_id = workspaceId;
+        }
+
+        const { data: updated, error: updateErr } = await serviceClient
+          .from("git_connections")
+          .update(updatePayload)
+          .eq("id", connectionId)
+          .eq("organization_id", organizationId)
+          .select("id, workspace_id, repo_owner, repo_name, github_token")
+          .maybeSingle();
+
+        if (updateErr) {
+          if (updateErr.code === "23505") {
+            return errorResponse(
+              "Já existe uma conexão GitHub para este repositório neste workspace.",
+              409,
+              req
+            );
+          }
+          console.error("Failed to update git_connection via save_pat:", updateErr);
+          return errorResponse("Erro ao atualizar conexão GitHub", 500, req);
+        }
+
+        if (!updated) {
+          return notFoundOrForbiddenResponse("Git connection", req);
+        }
+
+        savedId = String(updated.id);
+        savedWorkspaceId = String(updated.workspace_id ?? savedWorkspaceId);
+        savedRepoOwner = String(updated.repo_owner ?? savedRepoOwner);
+        savedRepoName = String(updated.repo_name ?? savedRepoName);
+        const persistedToken =
+          typeof updated.github_token === "string" ? updated.github_token.trim() : "";
+        finalHasToken =
+          encryptedToken !== null ? true : persistedToken.length > 0;
+        finalEncrypted =
+          encryptedToken !== null
+            ? isEncryptedSecret(encryptedToken)
+            : isEncryptedSecret(persistedToken);
+      } else {
+        const { data: inserted, error: insertErr } = await serviceClient
+          .from("git_connections")
+          .insert({
+            organization_id: organizationId,
+            workspace_id: workspaceId,
+            connected_by: user.id,
+            provider: "github",
+            repo_owner: repoOwner,
+            repo_name: repoName,
+            default_branch: defaultBranch,
+            github_token: encryptedToken,
+            status: "active",
+          })
+          .select("id")
+          .single();
+
+        if (insertErr || !inserted) {
+          if (insertErr?.code === "23505") {
+            return errorResponse(
+              "Já existe uma conexão GitHub para este repositório neste workspace.",
+              409,
+              req
+            );
+          }
+          console.error("Failed to insert git_connection via save_pat:", insertErr);
+          return errorResponse("Erro ao salvar conexão GitHub", 500, req);
+        }
+
+        savedId = String(inserted.id);
+      }
+
+      try {
+        await serviceClient.from("audit_logs").insert({
+          user_id: user.id,
+          organization_id: organizationId,
+          action: "git_connection_pat_saved",
+          category: "integrations",
+          severity: "info",
+          entity_type: "git_connections",
+          entity_id: savedId,
+          message: savedRepoName
+            ? `Conexão GitHub ${savedRepoOwner}/${savedRepoName} salva via PAT`
+            : `Conexão GitHub @${savedRepoOwner} salva via PAT`,
+          metadata: {
+            provider: "github",
+            repo_owner: savedRepoOwner,
+            repo_name: savedRepoName,
+            workspace_id: savedWorkspaceId,
+            mode: hasConnectionId ? "updated" : "created",
+            has_token: finalHasToken,
+            encrypted: finalEncrypted,
+          },
+        });
+      } catch (auditErr) {
+        console.error("Failed to write git_connection_pat_saved audit log:", auditErr);
+      }
+
+      return jsonResponse(
+        {
+          id: savedId,
+          has_token: finalHasToken,
+          encrypted: finalEncrypted,
+        },
+        200,
+        req
+      );
+    }
+
+    if (action === "encrypt_existing") {
+      const cronOrService = requireCronOrServiceRole(req);
+      let isAuthorized = !(cronOrService instanceof Response);
+
+      if (!isAuthorized) {
+        const { data: platformAdmin, error: paErr } = await serviceClient
+          .from("platform_admins")
+          .select("role")
+          .eq("user_id", user.id)
+          .maybeSingle();
+
+        if (!paErr && platformAdmin?.role === "platform_admin") {
+          isAuthorized = true;
+        }
+      }
+
+      if (!isAuthorized) {
+        return errorResponse(
+          "Forbidden — platform_admin or service role required",
+          403,
+          req
+        );
+      }
+
+      return await handleEncryptExisting(serviceClient, req);
     }
 
     return errorResponse("Unsupported action", 400, req);

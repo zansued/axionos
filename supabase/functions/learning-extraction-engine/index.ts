@@ -351,7 +351,8 @@ Deno.serve(async (req) => {
                 source_domains: signal.source_domains,
                 recommended_action: signal.recommended_action,
               })
-              .eq("id", existing.id);
+              .eq("id", existing.id)
+              .eq("organization_id", organization_id);
             updated++;
           } else {
             await supabase.from("learning_candidates").insert({

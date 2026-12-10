@@ -3,6 +3,7 @@ import { jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { callAI } from "../_shared/ai-client.ts";
 import { pipelineLog, createJob, completeJob, failJob } from "../_shared/pipeline-helpers.ts";
 import { DETERMINISTIC_FILES } from "../_shared/code-sanitizers.ts";
+import { decryptSecret } from "../_shared/token-crypto.ts";
 
 Deno.serve(async (req) => {
   const result = await bootstrapPipeline(req, "pipeline-full-review");
@@ -103,9 +104,10 @@ Return ONLY valid JSON:
     const { data: gitConns } = await serviceClient.from("git_connections")
       .select("*").eq("organization_id", ctx.organizationId).eq("status", "active").limit(1);
     const gitConn = gitConns?.[0];
+    const githubToken = await decryptSecret(gitConn?.github_token);
 
-    if (gitConn?.github_token && fixes.length > 0) {
-      const ghHeaders = { Authorization: `Bearer ${gitConn.github_token}`, Accept: "application/vnd.github.v3+json", "Content-Type": "application/json" };
+    if (gitConn && githubToken && fixes.length > 0) {
+      const ghHeaders = { Authorization: `Bearer ${githubToken}`, Accept: "application/vnd.github.v3+json", "Content-Type": "application/json" };
       const GITHUB_API = "https://api.github.com";
       const branchName = `fix/${initiative.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40)}-review`;
       const baseBranch = gitConn.default_branch || "main";

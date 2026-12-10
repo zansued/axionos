@@ -6,6 +6,7 @@ import { useAuth } from "@/contexts/AuthContext";
 import { useOrg } from "@/contexts/OrgContext";
 import { usePipeline } from "@/contexts/PipelineContext";
 import { supabase } from "@/integrations/supabase/client";
+import type { Json, TablesInsert } from "@/integrations/supabase/types";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useToast } from "@/hooks/use-toast";
 import { getUserFriendlyError } from "@/lib/error-utils";
@@ -67,6 +68,51 @@ const ACTIVE_PROCESSING_STATUSES = new Set<string>([
   "managing_portfolio",
   "evolving_system",
 ]);
+
+interface SimulationRange {
+  min_usd?: number | null;
+  max_usd?: number | null;
+  min?: number | null;
+  max?: number | null;
+}
+
+interface SimulationReportPayload {
+  pipeline_recommendation?: string;
+  risk_flags?: Json;
+  estimated_cost_range?: SimulationRange;
+  estimated_time_minutes?: SimulationRange;
+  recommended_generation_depth?: string;
+}
+
+interface GitConnectionSafeRow {
+  id: string;
+  repo_owner: string;
+  repo_name: string;
+  default_branch: string;
+  has_token: boolean;
+  status: string;
+  provider: string;
+  workspace_id: string;
+  created_at: string;
+}
+
+interface GitConnectionsSafeClient {
+  from(table: "git_connections_safe"): {
+    select(columns: string): {
+      eq(column: string, value: string): {
+        eq(column: string, value: string): {
+          order(
+            column: string,
+            options: { ascending: boolean }
+          ): Promise<{
+            data: GitConnectionSafeRow[] | null;
+            error: { message: string } | null;
+          }>;
+        };
+      };
+    };
+  };
+}
 
 function isStageActivelyProcessing(stageStatus: string | null | undefined): boolean {
   return Boolean(stageStatus && ACTIVE_PROCESSING_STATUSES.has(stageStatus));
@@ -145,7 +191,7 @@ export default function Initiatives() {
     enabled: !!currentOrg,
     refetchInterval: (query) => {
       // Poll every 5s ONLY when an initiative is actively executing (not idle at human gates)
-      const inits = query.state.data as any[] | undefined;
+      const inits = query.state.data;
       if (!inits) return false;
       const hasProcessing = inits.some(
         (i) => isRunning(i.id) || isStageActivelyProcessing(i.stage_status)
@@ -154,7 +200,7 @@ export default function Initiatives() {
     },
   });
 
-  const selected = initiatives.find((i: any) => i.id === selectedId);
+  const selected = initiatives.find((i) => i.id === selectedId);
   const selectedIsProcessing = Boolean(
     selected && (isRunning(selected.id) || isStageActivelyProcessing(selected.stage_status))
   );
@@ -203,8 +249,11 @@ export default function Initiatives() {
         brief.integrations.length > 0 && `Integrations: ${brief.integrations.join(", ")}`,
       ].filter(Boolean).join("\n");
 
-      const simReport = brief._simulation_report as Record<string, unknown> | undefined;
-      const insertData: Record<string, unknown> = {
+      const simReport =
+        brief._simulation_report && typeof brief._simulation_report === "object"
+          ? (brief._simulation_report as SimulationReportPayload)
+          : undefined;
+      const insertData: TablesInsert<"initiatives"> = {
         title: brief.name,
         description: enrichedDesc,
         idea_raw: brief.description,
@@ -214,17 +263,17 @@ export default function Initiatives() {
         status: "idea",
         complexity: brief.core_features.length + brief.integrations.length <= 3 ? "low" : brief.core_features.length + brief.integrations.length <= 6 ? "medium" : "high",
         target_user: brief.target_audience || null,
-        initiative_brief: brief._initiative_brief || null,
-        blueprint: brief._blueprint || null,
+        initiative_brief: (brief._initiative_brief as unknown as Json) ?? null,
+        blueprint: (brief._blueprint as Json) ?? null,
         generation_depth: brief._initiative_brief?.generation_depth || null,
-        simulation_report: simReport || null,
-        pipeline_recommendation: (simReport?.pipeline_recommendation as string) || null,
-        risk_flags: (simReport?.risk_flags as unknown) || null,
-        estimated_cost_min: (simReport?.estimated_cost_range as any)?.min_usd || null,
-        estimated_cost_max: (simReport?.estimated_cost_range as any)?.max_usd || null,
-        estimated_time_min: (simReport?.estimated_time_minutes as any)?.min || null,
-        estimated_time_max: (simReport?.estimated_time_minutes as any)?.max || null,
-        recommended_generation_depth: (simReport?.recommended_generation_depth as string) || null,
+        simulation_report: (simReport as unknown as Json) ?? null,
+        pipeline_recommendation: simReport?.pipeline_recommendation || null,
+        risk_flags: simReport?.risk_flags ?? null,
+        estimated_cost_min: simReport?.estimated_cost_range?.min_usd || null,
+        estimated_cost_max: simReport?.estimated_cost_range?.max_usd || null,
+        estimated_time_min: simReport?.estimated_time_minutes?.min || null,
+        estimated_time_max: simReport?.estimated_time_minutes?.max || null,
+        recommended_generation_depth: simReport?.recommended_generation_depth || null,
         discovery_payload: {
           product_type: brief.product_type,
           core_features: brief.core_features,
@@ -232,11 +281,11 @@ export default function Initiatives() {
           generation_depth: brief.generation_depth,
           technical_preferences: brief.technical_preferences,
           deployment_target: brief.deployment_target,
-        },
+        } as unknown as Json,
       };
       const { data, error } = await supabase
         .from("initiatives")
-        .insert(insertData as any)
+        .insert(insertData)
         .select().single();
       if (error) throw error;
       return data;
@@ -246,21 +295,22 @@ export default function Initiatives() {
       setSelectedId(data.id);
       toast({ title: t("initiatives.created") });
     },
-    onError: (e: any) => toast({ variant: "destructive", title: t("common.error"), description: getUserFriendlyError(e) }),
+    onError: (e: unknown) => toast({ variant: "destructive", title: t("common.error"), description: getUserFriendlyError(e) }),
   });
 
-  const { data: gitConnections = [] } = useQuery({
+  const { data: gitConnections = [] } = useQuery<GitConnectionSafeRow[]>({
     queryKey: ["git-connections", currentOrg?.id],
     queryFn: async () => {
       if (!currentOrg) return [];
-      const { data, error } = await (supabase as any)
+      const safeClient = supabase as unknown as GitConnectionsSafeClient;
+      const { data, error } = await safeClient
         .from("git_connections_safe")
         .select("id, repo_owner, repo_name, default_branch, has_token, status, provider, workspace_id, created_at")
         .eq("organization_id", currentOrg.id)
         .eq("status", "active")
         .order("created_at", { ascending: false });
-      if (error) throw error;
-      return data || [];
+      if (error) throw new Error(error.message);
+      return data ?? [];
     },
     enabled: !!currentOrg,
   });
@@ -275,13 +325,13 @@ export default function Initiatives() {
       toast({ title: t("initiatives.deleted"), description: t("initiatives.deletedDesc") });
       setSelectedId(null);
       queryClient.invalidateQueries({ queryKey: ["initiatives"] });
-    } catch (e: any) {
+    } catch (e: unknown) {
       toast({ variant: "destructive", title: t("initiatives.deleteError"), description: getUserFriendlyError(e) });
     }
   };
 
   const handleExportCSV = () => {
-    const rows = initiatives.map((i: any) => ({
+    const rows = initiatives.map((i) => ({
       title: i.title,
       status: i.status,
       stage: i.stage_status,
@@ -293,7 +343,7 @@ export default function Initiatives() {
   };
 
   const handleExportPDF = () => {
-    const rows = initiatives.map((i: any) => ({
+    const rows = initiatives.map((i) => ({
       title: i.title,
       status: i.status,
       stage: i.stage_status,

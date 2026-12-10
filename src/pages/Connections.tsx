@@ -64,6 +64,13 @@ interface OAuthStartResponse {
   error?: string;
 }
 
+interface SavePatResponse {
+  id?: string;
+  has_token?: boolean;
+  encrypted?: boolean;
+  error?: string;
+}
+
 interface GitConnectionsSafeClient {
   from(table: "git_connections_safe"): {
     select(columns: string): {
@@ -132,6 +139,35 @@ async function extractOAuthStartPayload(
   }
 
   return {};
+}
+
+async function extractFunctionErrorMessage(
+  data: { error?: string } | null | undefined,
+  error: unknown,
+  fallback: string
+): Promise<string> {
+  if (data?.error && data.error.trim()) {
+    return data.error;
+  }
+
+  if (error && typeof error === "object" && "context" in error) {
+    const ctx = (error as { context?: unknown }).context;
+    if (ctx instanceof Response) {
+      try {
+        const parsed = (await ctx.clone().json()) as unknown;
+        if (parsed && typeof parsed === "object" && "error" in parsed) {
+          const msg = (parsed as { error?: unknown }).error;
+          if (typeof msg === "string" && msg.trim()) {
+            return msg;
+          }
+        }
+      } catch {
+        // Ignore non-JSON error body
+      }
+    }
+  }
+
+  return getErrorMessage(error, fallback);
 }
 
 function isSafeGitHubAuthorizeUrl(rawUrl: string): boolean {
@@ -359,16 +395,30 @@ export default function Connections() {
       if (!currentOrg || !user) throw new Error("Sem organização");
       const wsId = workspaces[0]?.id;
       if (!wsId) throw new Error("Nenhum workspace disponível");
-      const { error } = await supabase.from("git_connections").insert({
-        organization_id: currentOrg.id,
-        workspace_id: wsId,
-        connected_by: user.id,
-        repo_owner: gitForm.repo_owner.trim(),
-        repo_name: gitForm.repo_name.trim(),
-        default_branch: gitForm.default_branch.trim() || "main",
-        github_token: gitForm.github_token.trim() || null,
-      });
-      if (error) throw error;
+      const trimmedToken = gitForm.github_token.trim();
+      const { data, error } = await supabase.functions.invoke<SavePatResponse>(
+        "github-oauth-connect",
+        {
+          body: {
+            action: "save_pat",
+            organization_id: currentOrg.id,
+            workspace_id: wsId,
+            repo_owner: gitForm.repo_owner.trim(),
+            repo_name: gitForm.repo_name.trim(),
+            default_branch: gitForm.default_branch.trim() || "main",
+            github_token: trimmedToken || undefined,
+          },
+        }
+      );
+      if (error || data?.error) {
+        const message = await extractFunctionErrorMessage(
+          data,
+          error,
+          "Erro ao salvar conexão GitHub"
+        );
+        throw new Error(message);
+      }
+      return data;
     },
     onSuccess: () => {
       toast.success("Conexão Git adicionada!");

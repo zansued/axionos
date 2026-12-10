@@ -209,7 +209,7 @@ Deno.serve(async (req) => {
         });
       }
 
-      await sc.from("architecture_rollout_sandboxes").update({ status: result.new_sandbox_status }).eq("id", body.sandbox_id);
+      await sc.from("architecture_rollout_sandboxes").update({ status: result.new_sandbox_status }).eq("id", body.sandbox_id).eq("organization_id", organization_id);
 
       return jsonResponse({ success: true, new_status: result.new_sandbox_status });
     }

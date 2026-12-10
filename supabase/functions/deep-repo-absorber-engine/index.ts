@@ -8,6 +8,7 @@ import {
   COMMON_FIELDS,
   type Schema,
 } from "../_shared/input-validation.ts";
+import { decryptSecret } from "../_shared/token-crypto.ts";
 
 const GITHUB_API = "https://api.github.com";
 
@@ -175,8 +176,9 @@ Deno.serve(async (req) => {
       Accept: "application/vnd.github.v3+json",
       "User-Agent": "AxionOS-Deep-Absorber"
     };
-    if (gitConns?.[0]?.github_token) {
-      ghHeaders["Authorization"] = `Bearer ${gitConns[0].github_token}`;
+    const decryptedToken = await decryptSecret(gitConns?.[0]?.github_token);
+    if (decryptedToken) {
+      ghHeaders["Authorization"] = `Bearer ${decryptedToken}`;
     }
 
     // 1. Surface Mapping — verify repo access before proceeding

@@ -246,7 +246,7 @@ Deno.serve(async (req) => {
           result = { error: "Override limits contain forbidden keys", blocked: guard.blocked_overrides }; break;
         }
 
-        await serviceClient.from("tenant_policy_preference_profiles").update({ status: "active" }).eq("id", profile_id);
+        await serviceClient.from("tenant_policy_preference_profiles").update({ status: "active" }).eq("id", profile_id).eq("organization_id", organization_id);
 
         await serviceClient.from("audit_logs").insert({
           user_id: user.id, action: "tenant_policy_profile_activated", category: "learning",
@@ -267,7 +267,7 @@ Deno.serve(async (req) => {
           result = { error: "Profile not found or cross-org" }; break;
         }
 
-        await serviceClient.from("tenant_policy_preference_profiles").update({ status: "deprecated" }).eq("id", profile_id);
+        await serviceClient.from("tenant_policy_preference_profiles").update({ status: "deprecated" }).eq("id", profile_id).eq("organization_id", organization_id);
 
         await serviceClient.from("audit_logs").insert({
           user_id: user.id, action: "tenant_policy_profile_deprecated", category: "learning",
@@ -288,7 +288,7 @@ Deno.serve(async (req) => {
           result = { error: "Not found or cross-org" }; break;
         }
 
-        await serviceClient.from("tenant_policy_recommendations").update({ status: "accepted" }).eq("id", recommendation_id);
+        await serviceClient.from("tenant_policy_recommendations").update({ status: "accepted" }).eq("id", recommendation_id).eq("organization_id", organization_id);
 
         await serviceClient.from("audit_logs").insert({
           user_id: user.id, action: "tenant_policy_recommendation_reviewed", category: "learning",
@@ -309,7 +309,7 @@ Deno.serve(async (req) => {
           result = { error: "Not found or cross-org" }; break;
         }
 
-        await serviceClient.from("tenant_policy_recommendations").update({ status: "rejected" }).eq("id", recommendation_id);
+        await serviceClient.from("tenant_policy_recommendations").update({ status: "rejected" }).eq("id", recommendation_id).eq("organization_id", organization_id);
 
         await serviceClient.from("audit_logs").insert({
           user_id: user.id, action: "tenant_policy_recommendation_reviewed", category: "learning",

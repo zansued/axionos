@@ -2,6 +2,7 @@ import { handleCors, jsonResponse, errorResponse, notFoundOrForbiddenResponse } 
 import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 import { isValidUuid, isValidGitHubSegment, isValidGitHubPath } from "../_shared/url-safety.ts";
 import { utf8ToBase64 } from "../_shared/text-encoding.ts";
+import { decryptSecret } from "../_shared/token-crypto.ts";
 
 const GITHUB_API = "https://api.github.com";
 
@@ -43,7 +44,7 @@ Deno.serve(async (req) => {
       });
       if (denied) return denied;
 
-      resolvedToken = conn.github_token;
+      resolvedToken = (await decryptSecret(conn.github_token)) ?? undefined;
       resolvedOwner = resolvedOwner || conn.repo_owner;
       resolvedRepo = resolvedRepo || conn.repo_name;
       resolvedDefaultBranch = conn.default_branch || undefined;

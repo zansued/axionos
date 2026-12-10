@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, type ComponentType, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { AnimatedTooltip, type TooltipItem } from "@/components/ui/animated-tooltip";
@@ -51,12 +51,188 @@ interface GitConnection {
   repo_name: string;
   default_branch: string;
   has_token?: boolean;
+  workspace_id?: string;
+}
+
+interface DiscoveryEstimate {
+  effort_weeks?: string | number | null;
+  estimated_stories?: string | number | null;
+}
+
+interface DiscoveryPayload {
+  refined_idea?: string | null;
+  business_model?: string | null;
+  mvp_scope?: string | null;
+  market_analysis?: string | null;
+  suggested_stack?: string | null;
+  strategic_vision?: string | null;
+  feasibility_analysis?: string | null;
+  initial_estimate?: DiscoveryEstimate | null;
+}
+
+interface ExecutionProgressValidation {
+  current_artifact_summary?: string | null;
+  last_issue_summary?: string | null;
+}
+
+interface ExecutionProgressData {
+  current_subtask_description?: string | null;
+  current_file?: string | null;
+  validation?: ExecutionProgressValidation | null;
+  [key: string]: unknown;
+}
+
+interface BuildHealthCheck {
+  id: string;
+  category: string;
+  label: string;
+  status: "pass" | "fail" | "warn" | "fixed";
+  detail?: string;
+}
+
+interface BuildHealthSummary {
+  total: number;
+  pass: number;
+  fixed: number;
+  warn: number;
+  fail: number;
+  score: number;
+}
+
+interface BuildHealthReportData {
+  checks: BuildHealthCheck[];
+  summary: BuildHealthSummary;
+  issues: string[];
+}
+
+interface PublishJobOutputs {
+  repo_url?: string | null;
+  owner?: string | null;
+  repo?: string | null;
+  branch?: string | null;
+  health_report?: BuildHealthReportData | null;
+  [key: string]: unknown;
+}
+
+interface InitiativeSquadMemberRecord {
+  id: string;
+  role_in_squad?: string | null;
+  agents?: {
+    name?: string | null;
+    role?: string | null;
+  } | null;
+}
+
+interface InitiativeSquadRecord {
+  id: string;
+  name?: string | null;
+  squad_members?: InitiativeSquadMemberRecord[] | null;
+}
+
+export interface InitiativeRecord {
+  id: string;
+  title: string;
+  description?: string | null;
+  organization_id: string;
+  workspace_id?: string | null;
+  status?: string | null;
+  stage_status?: string | null;
+  execution_progress?: unknown;
+  discovery_payload?: unknown;
+  repo_url?: string | null;
+  deploy_url?: string | null;
+  deploy_status?: string | null;
+  deploy_target?: string | null;
+  deploy_mode?: string | null;
+  deploy_deployment_id?: string | null;
+  deploy_build_logs?: unknown;
+  deploy_auto_repair_count?: number | null;
+  deploy_error_code?: string | null;
+  deploy_error_message?: string | null;
+  health_status?: string | null;
+  deployed_at?: string | null;
+  last_deploy_check_at?: string | null;
+  commit_hash?: string | null;
+  approved_at_discovery?: string | null;
+  approved_at_squad?: string | null;
+  approved_at_planning?: string | null;
+  refined_idea?: string | null;
+  complexity?: string | null;
+  risk_level?: string | null;
+  prd_content?: string | null;
+  architecture_content?: string | null;
+  updated_at?: string | null;
+  created_at?: string | null;
+  squads?: InitiativeSquadRecord[] | null;
+}
+
+export type InitiativeJobRecord = {
+  id: string;
+  stage: string;
+  status: string;
+  outputs?: unknown;
+  duration_ms?: number | null;
+  cost_usd?: number | null;
+  model?: string | null;
+  created_at?: string;
+  error?: string | null;
+};
+
+export interface StorySubtaskRecord {
+  id: string;
+  description: string;
+  status: string;
+  sort_order: number;
+  file_path?: string | null;
+}
+
+export interface StoryPhaseRecord {
+  id: string;
+  name: string;
+  sort_order: number;
+  story_subtasks?: StorySubtaskRecord[] | null;
+}
+
+export interface StoryRecord {
+  id: string;
+  title: string;
+  description?: string | null;
+  priority: string;
+  story_phases?: StoryPhaseRecord[] | null;
+}
+
+interface SavePatResponse {
+  connection_id?: string;
+  id?: string;
+  connection?: { id?: string };
+  error?: string;
+}
+
+function parseRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function getPublishOutputs(outputs: unknown): PublishJobOutputs | null {
+  const rec = parseRecord(outputs);
+  return rec ? (rec as PublishJobOutputs) : null;
+}
+
+function isBuildHealthReport(value: unknown): value is BuildHealthReportData {
+  const rec = parseRecord(value);
+  return Boolean(
+    rec &&
+      Array.isArray(rec.checks) &&
+      parseRecord(rec.summary) &&
+      Array.isArray(rec.issues)
+  );
 }
 
 interface InitiativeDetailProps {
-  initiative: any;
-  jobs: any[];
-  stories?: any[];
+  initiative: InitiativeRecord;
+  jobs: InitiativeJobRecord[];
+  stories?: StoryRecord[];
   runningStage: string | null;
   gitConnections?: GitConnection[];
   onRunStage: (
@@ -73,15 +249,13 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
   const stageStatus = initiative.stage_status || initiative.status || "draft";
   const macroIdx = getMacroStageIndex(stageStatus);
   const actions = getAvailableActions(stageStatus);
-  const liveExecution = initiative.execution_progress && typeof initiative.execution_progress === "object"
-    ? initiative.execution_progress as Record<string, any>
-    : null;
+  const liveExecution = parseRecord(initiative.execution_progress) as ExecutionProgressData | null;
   const liveTraceLabel = runningStage === "execution"
     ? liveExecution?.current_subtask_description || liveExecution?.current_file || null
     : runningStage === "validation"
       ? liveExecution?.validation?.current_artifact_summary || liveExecution?.validation?.last_issue_summary || null
       : null;
-  const dp = initiative.discovery_payload || {};
+  const dp: DiscoveryPayload = (parseRecord(initiative.discovery_payload) as DiscoveryPayload | null) ?? {};
   const { toast: publishToast } = useToast();
   const queryClient = useQueryClient();
   const [rollbackConfirm, setRollbackConfirm] = useState<{ key: string; label: string } | null>(null);
@@ -96,7 +270,7 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
   const [ghRepo, setGhRepo] = useState(gitConnections[0]?.repo_name || "");
   const [ghBranch, setGhBranch] = useState(gitConnections[0]?.default_branch || "main");
   const [selectedConnectionId, setSelectedConnectionId] = useState(gitConnections[0]?.id || "manual");
-  const [saveToken, setSaveToken] = useState(true);
+  const [saveToken] = useState(true);
   const [ghTargets, setGhTargets] = useState<Array<{ login: string; type: "user" | "org" }>>([]);
   const [loadingGhTargets, setLoadingGhTargets] = useState(false);
 
@@ -241,35 +415,73 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
 
   const handlePublish = async () => {
     const trimmedToken = ghToken.trim();
-    if ((!trimmedToken && !hasServerToken) || !ghOwner) return;
-    // Save newly typed token to git_connections if requested (write-only from browser)
-    if (trimmedToken && saveToken && selectedConnectionId && selectedConnectionId !== "manual") {
-      const { error } = await supabase
-        .from("git_connections")
-        .update({ github_token: trimmedToken } as any)
-        .eq("id", selectedConnectionId);
-      if (error) {
-        console.error("Failed to save token:", error);
-      } else {
-        publishToast({ title: "Token salvo na conexão Git" });
+    const trimmedOwner = ghOwner.trim();
+    const trimmedRepo = ghRepo.trim();
+    const trimmedBranch = ghBranch.trim() || "main";
+    if ((!trimmedToken && !hasServerToken) || !trimmedOwner) return;
+
+    const selectedConnId =
+      selectedConnectionId && selectedConnectionId !== "manual"
+        ? selectedConnectionId
+        : undefined;
+    const workspaceId =
+      initiative.workspace_id ??
+      selectedConn?.workspace_id ??
+      gitConnections[0]?.workspace_id ??
+      undefined;
+    let effectiveConnectionId = selectedConnId;
+    let savedOnServer = false;
+
+    // Save newly typed PAT through github-oauth-connect so tokens are encrypted server-side (AES-256-GCM)
+    if (trimmedToken && saveToken && (selectedConnId || workspaceId)) {
+      try {
+        const { data: saveData, error } = await supabase.functions.invoke<SavePatResponse>(
+          "github-oauth-connect",
+          {
+            body: {
+              action: "save_pat",
+              organization_id: initiative.organization_id,
+              workspace_id: workspaceId,
+              connection_id: selectedConnId,
+              repo_owner: trimmedOwner,
+              repo_name: trimmedRepo,
+              default_branch: trimmedBranch,
+              github_token: trimmedToken,
+            },
+          }
+        );
+        if (error || saveData?.error) {
+          console.error("Failed to save token via github-oauth-connect:", error ?? saveData?.error);
+        } else {
+          const returnedConnId =
+            saveData?.connection_id ?? saveData?.id ?? saveData?.connection?.id;
+          if (typeof returnedConnId === "string" && returnedConnId.trim()) {
+            effectiveConnectionId = returnedConnId;
+          }
+          savedOnServer = Boolean(effectiveConnectionId);
+          void queryClient.invalidateQueries({ queryKey: ["git-connections"] });
+          publishToast({ title: "Token salvo com criptografia na conexão Git" });
+        }
+      } catch (err: unknown) {
+        console.error("Failed to save token via github-oauth-connect:", err);
       }
     }
+
     onRunStage("publish", undefined, {
-      ...(trimmedToken ? { github_token: trimmedToken } : {}),
-      ...(selectedConnectionId && selectedConnectionId !== "manual"
-        ? { connection_id: selectedConnectionId }
-        : {}),
-      owner: ghOwner,
-      repo: ghRepo,
-      base_branch: ghBranch || "main",
+      ...(!savedOnServer && trimmedToken ? { github_token: trimmedToken } : {}),
+      ...(effectiveConnectionId ? { connection_id: effectiveConnectionId } : {}),
+      owner: trimmedOwner,
+      repo: trimmedRepo,
+      base_branch: trimmedBranch,
     });
     setGhToken("");
     setPublishOpen(false);
   };
 
   // Find publish job with repo URL
-  const publishJob = jobs.find((j: any) => j.stage === "publish" && j.status === "success");
-  const repoUrl = initiative.repo_url || publishJob?.outputs?.repo_url;
+  const publishJob = jobs.find((j) => j.stage === "publish" && j.status === "success");
+  const publishOutputs = getPublishOutputs(publishJob?.outputs);
+  const repoUrl = initiative.repo_url || publishOutputs?.repo_url || undefined;
   const deployUrl = initiative.deploy_url;
 
   return (
@@ -641,7 +853,7 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
       {/* Architecture Subjobs Panel */}
       <ArchitectureSubjobsPanel
         initiativeId={initiative.id}
-        jobId={jobs.find((j: any) => j.stage === "architecture")?.id || null}
+        jobId={jobs.find((j) => j.stage === "architecture")?.id || null}
       />
 
       {/* Execution Progress (real-time) */}
@@ -668,7 +880,7 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
                 <GitBranch className="h-5 w-5 text-primary" />
                 <div>
                   <p className="text-sm font-medium">
-                    {publishJob?.outputs?.owner}/{publishJob?.outputs?.repo}
+                    {publishOutputs?.owner}/{publishOutputs?.repo}
                   </p>
                   <p className="text-[10px] text-muted-foreground">main branch</p>
                 </div>
@@ -679,9 +891,9 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
                     <GitBranch className="h-3.5 w-3.5" /> Repository <ExternalLink className="h-3 w-3" />
                   </Button>
                 </a>
-                {publishJob?.outputs?.owner && publishJob?.outputs?.repo && (
+                {publishOutputs?.owner && publishOutputs?.repo && (
                   <a
-                    href={`https://github.com/${publishJob.outputs.owner}/${publishJob.outputs.repo}/archive/refs/heads/${publishJob.outputs.branch || "main"}.zip`}
+                    href={`https://github.com/${publishOutputs.owner}/${publishOutputs.repo}/archive/refs/heads/${publishOutputs.branch || "main"}.zip`}
                     target="_blank"
                     rel="noopener noreferrer"
                   >
@@ -802,8 +1014,8 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
       <RepairRoutingCard initiativeId={initiative.id} />
 
       {/* Build Health Report */}
-      {publishJob?.outputs?.health_report && (
-        <BuildHealthReport report={publishJob.outputs.health_report} />
+      {isBuildHealthReport(publishOutputs?.health_report) && (
+        <BuildHealthReport report={publishOutputs.health_report} />
       )}
 
       {/* Discovery Results */}
@@ -816,8 +1028,18 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-              <MetricCard icon={Layers} label="Complexidade" value={initiative.complexity} className={RISK_COLORS[initiative.complexity] || ""} />
-              <MetricCard icon={AlertTriangle} label="Risco" value={initiative.risk_level} className={RISK_COLORS[initiative.risk_level] || ""} />
+              <MetricCard
+                icon={Layers}
+                label="Complexidade"
+                value={initiative.complexity}
+                className={(initiative.complexity ? RISK_COLORS[initiative.complexity] : undefined) || ""}
+              />
+              <MetricCard
+                icon={AlertTriangle}
+                label="Risco"
+                value={initiative.risk_level}
+                className={(initiative.risk_level ? RISK_COLORS[initiative.risk_level] : undefined) || ""}
+              />
               {(dp.initial_estimate?.effort_weeks) && (
                 <MetricCard icon={Target} label="Estimativa" value={`${dp.initial_estimate.effort_weeks} sem.`} />
               )}
@@ -838,7 +1060,7 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
       )}
 
       {/* Squad */}
-      {initiative.squads?.length > 0 && (
+      {(initiative.squads?.length ?? 0) > 0 && (
         <Card className="border-border/50">
           <CardHeader className="pb-2">
             <CardTitle className="text-sm font-display flex items-center gap-2">
@@ -847,8 +1069,8 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
           </CardHeader>
           <CardContent>
             {(() => {
-              const members: TooltipItem[] = (initiative.squads[0].squad_members || []).map(
-                (sm: any, i: number) => ({
+              const members: TooltipItem[] = (initiative.squads?.[0]?.squad_members || []).map(
+                (sm, i) => ({
                   id: i,
                   name: sm.agents?.name || "Agent",
                   designation: sm.role_in_squad || sm.agents?.role || "member",
@@ -912,10 +1134,10 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
               <p className="text-xs text-muted-foreground py-4 text-center">Carregando stories...</p>
             ) : (
             <div className="space-y-3">
-              {stories.map((story: any) => {
+              {stories.map((story) => {
                 const phases = story.story_phases || [];
-                const allSubtasks = phases.flatMap((p: any) => p.story_subtasks || []);
-                const completed = allSubtasks.filter((s: any) => s.status === "completed").length;
+                const allSubtasks = phases.flatMap((p) => p.story_subtasks || []);
+                const completed = allSubtasks.filter((s) => s.status === "completed").length;
                 const total = allSubtasks.length;
                 return (
                   <div key={story.id} className="border border-border/30 rounded-lg p-3 space-y-2">
@@ -935,15 +1157,15 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
                     )}
                     {phases.length > 0 && (
                       <div className="space-y-1.5">
-                        {phases
-                          .sort((a: any, b: any) => a.sort_order - b.sort_order)
-                          .map((phase: any) => (
+                        {[...phases]
+                          .sort((a, b) => a.sort_order - b.sort_order)
+                          .map((phase) => (
                           <div key={phase.id}>
                             <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">{phase.name}</p>
                             <div className="ml-2 space-y-0.5">
-                              {(phase.story_subtasks || [])
-                                .sort((a: any, b: any) => a.sort_order - b.sort_order)
-                                .map((st: any) => (
+                              {[...(phase.story_subtasks || [])]
+                                .sort((a, b) => a.sort_order - b.sort_order)
+                                .map((st) => (
                                 <div key={st.id} className="flex items-center gap-2 text-xs">
                                   <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${
                                     st.status === "completed" ? "bg-success" :
@@ -1003,7 +1225,9 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
           </CardHeader>
           <CardContent>
             <div className="space-y-2">
-              {jobs.map((job: any) => (
+              {jobs.map((job) => {
+                const jobOutputs = getPublishOutputs(job.outputs);
+                return (
                 <div key={job.id} className="flex items-center justify-between gap-2 text-xs border border-border/30 rounded-lg p-2">
                   <div className="flex items-center gap-2">
                     <Badge
@@ -1016,19 +1240,20 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
                     {job.stage === "rework" && (
                       <span className="text-destructive text-[10px]">⟲ rollback</span>
                     )}
-                    {job.stage === "publish" && job.outputs?.repo_url && (
-                      <a href={job.outputs.repo_url} target="_blank" rel="noopener noreferrer" className="text-primary hover:underline flex items-center gap-0.5">
+                    {job.stage === "publish" && jobOutputs?.repo_url && (
+                      <a href={jobOutputs.repo_url} target="_blank" rel="noopener noreferrer" className="text-primary hover:underline flex items-center gap-0.5">
                         Repo <ExternalLink className="h-2.5 w-2.5" />
                       </a>
                     )}
                   </div>
                   <div className="flex items-center gap-3 text-muted-foreground">
                     {job.duration_ms && <span className="flex items-center gap-0.5"><Clock className="h-3 w-3" />{(job.duration_ms / 1000).toFixed(1)}s</span>}
-                    {job.cost_usd > 0 && <span className="flex items-center gap-0.5"><DollarSign className="h-3 w-3" />${Number(job.cost_usd).toFixed(4)}</span>}
+                    {job.cost_usd != null && job.cost_usd > 0 && <span className="flex items-center gap-0.5"><DollarSign className="h-3 w-3" />${Number(job.cost_usd).toFixed(4)}</span>}
                     {job.model && <span>{job.model}</span>}
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           </CardContent>
         </Card>
@@ -1037,7 +1262,17 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
   );
 }
 
-function MetricCard({ icon: Icon, label, value, className = "" }: { icon: any; label: string; value: any; className?: string }) {
+function MetricCard({
+  icon: Icon,
+  label,
+  value,
+  className = "",
+}: {
+  icon: ComponentType<{ className?: string }>;
+  label: string;
+  value: ReactNode;
+  className?: string;
+}) {
   return (
     <div className={`rounded-lg p-2.5 text-center ${className || "bg-muted/30"}`}>
       <Icon className="h-4 w-4 mx-auto mb-1 opacity-70" />
@@ -1047,7 +1282,15 @@ function MetricCard({ icon: Icon, label, value, className = "" }: { icon: any; l
   );
 }
 
-function DiscoverySection({ icon: Icon, title, content }: { icon: any; title: string; content: string | null }) {
+function DiscoverySection({
+  icon: Icon,
+  title,
+  content,
+}: {
+  icon: ComponentType<{ className?: string }>;
+  title: string;
+  content: string | null | undefined;
+}) {
   if (!content) return null;
   return (
     <div className="space-y-1">

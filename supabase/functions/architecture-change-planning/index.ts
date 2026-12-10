@@ -192,7 +192,7 @@ Deno.serve(async (req) => {
       // Mark stale plans
       const stalePlanIds = identifyStalePlans((existingPlans || []) as any[]);
       for (const staleId of stalePlanIds) {
-        await sc.from("architecture_change_plans").update({ status: "archived" }).eq("id", staleId);
+        await sc.from("architecture_change_plans").update({ status: "archived" }).eq("id", staleId).eq("organization_id", organization_id);
       }
 
       return jsonResponse({ outcomes_evaluated: (outcomes || []).length, plans_created: created, stale_archived: stalePlanIds.length });
@@ -237,7 +237,7 @@ Deno.serve(async (req) => {
       if (reviewErr) return errorResponse(reviewErr.message, 500);
 
       await sc.from("architecture_change_plans")
-        .update({ status: result.new_plan_status }).eq("id", body.plan_id);
+        .update({ status: result.new_plan_status }).eq("id", body.plan_id).eq("organization_id", organization_id);
 
       return jsonResponse({ success: true, new_status: result.new_plan_status });
     }

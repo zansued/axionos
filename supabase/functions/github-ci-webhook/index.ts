@@ -5,6 +5,7 @@ import { assertGitHubApiUrl, extractBearerToken, isValidSecret, isValidUuid } fr
 import { pipelineLog, createJob, completeJob, failJob } from "../_shared/pipeline-helpers.ts";
 import { recordError, generateBrainContext } from "../_shared/brain-helpers.ts";
 import type { PipelineContext } from "../_shared/pipeline-helpers.ts";
+import { decryptSecret } from "../_shared/token-crypto.ts";
 
 /**
  * GitHub CI Webhook — receives native GitHub Actions webhook events
@@ -637,9 +638,10 @@ async function handleGitHubEvent(
         .limit(1)
         .maybeSingle();
 
-      if (gitConn?.github_token) {
+      const decryptedGitHubToken = await decryptSecret(gitConn?.github_token);
+      if (decryptedGitHubToken) {
         buildLog = await fetchPlainTextCILogs(
-          gitConn.github_token,
+          decryptedGitHubToken,
           repoOwner,
           repoName,
           event,

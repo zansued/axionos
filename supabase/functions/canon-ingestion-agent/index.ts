@@ -96,7 +96,7 @@ Deno.serve(async (req) => {
         await serviceClient.from("canon_sources").update({
           ingestion_lifecycle_state: "queued",
           updated_at: new Date().toISOString(),
-        }).eq("id", source_id);
+        }).eq("id", source_id).eq("organization_id", orgId);
 
         const { data: syncRun, error: syncErr } = await serviceClient
           .from("canon_source_sync_runs")
@@ -122,8 +122,8 @@ Deno.serve(async (req) => {
 
         try {
           console.log(`Scraping source: ${source.source_url}`);
-          await serviceClient.from("canon_sources").update({ ingestion_lifecycle_state: "fetched" }).eq("id", source_id);
-          await serviceClient.from("canon_source_sync_runs").update({ lifecycle_state: "fetched" }).eq("id", syncRun.id);
+          await serviceClient.from("canon_sources").update({ ingestion_lifecycle_state: "fetched" }).eq("id", source_id).eq("organization_id", orgId);
+          await serviceClient.from("canon_source_sync_runs").update({ lifecycle_state: "fetched" }).eq("id", syncRun.id).eq("organization_id", orgId);
 
           // Progressive scrape attempts: fast → standard → minimal
           const scrapeStrategies = [
@@ -168,18 +168,18 @@ Deno.serve(async (req) => {
           if (!scrapeSuccess) {
             const errMsg = scrapeData?.error || "All scrape strategies timed out";
             console.error("All Firecrawl strategies exhausted:", errMsg);
-            await serviceClient.from("canon_sources").update({ ingestion_lifecycle_state: "failed" }).eq("id", source_id);
-            await completeSyncRun(serviceClient, syncRun.id, source_id, 0, 0, 0, 0, 0, 0, `Firecrawl: ${errMsg}`, "failed");
+            await serviceClient.from("canon_sources").update({ ingestion_lifecycle_state: "failed" }).eq("id", source_id).eq("organization_id", orgId);
+            await completeSyncRun(serviceClient, syncRun.id, source_id, orgId, 0, 0, 0, 0, 0, 0, `Firecrawl: ${errMsg}`, "failed");
             return errorResponse(`Scrape failed after retries: ${errMsg}`, 502, req);
           }
 
           const markdown = scrapeData.data?.markdown || scrapeData.markdown || "";
 
-          await serviceClient.from("canon_sources").update({ ingestion_lifecycle_state: "parsed" }).eq("id", source_id);
-          await serviceClient.from("canon_source_sync_runs").update({ lifecycle_state: "parsed", documents_fetched: 1 }).eq("id", syncRun.id);
+          await serviceClient.from("canon_sources").update({ ingestion_lifecycle_state: "parsed" }).eq("id", source_id).eq("organization_id", orgId);
+          await serviceClient.from("canon_source_sync_runs").update({ lifecycle_state: "parsed", documents_fetched: 1 }).eq("id", syncRun.id).eq("organization_id", orgId);
 
           if (!markdown || markdown.length < 100) {
-            await completeSyncRun(serviceClient, syncRun.id, source_id, 0, 0, 0, 1, 0, 0, "Insufficient content extracted", "parsed");
+            await completeSyncRun(serviceClient, syncRun.id, source_id, orgId, 0, 0, 0, 1, 0, 0, "Insufficient content extracted", "parsed");
             return jsonResponse({ success: true, candidates_created: 0, message: "Insufficient content" }, 200, req);
           }
 
@@ -198,8 +198,8 @@ Deno.serve(async (req) => {
             });
           }
 
-          await serviceClient.from("canon_sources").update({ ingestion_lifecycle_state: "chunked" }).eq("id", source_id);
-          await serviceClient.from("canon_source_sync_runs").update({ lifecycle_state: "chunked", chunks_created: 1 }).eq("id", syncRun.id);
+          await serviceClient.from("canon_sources").update({ ingestion_lifecycle_state: "chunked" }).eq("id", source_id).eq("organization_id", orgId);
+          await serviceClient.from("canon_source_sync_runs").update({ lifecycle_state: "chunked", chunks_created: 1 }).eq("id", syncRun.id).eq("organization_id", orgId);
 
           console.log("Extracting patterns via LLM...");
           
@@ -304,25 +304,25 @@ Return ONLY a valid JSON array, no other text.`,
           }
 
           if (!llmResp) {
-            await serviceClient.from("canon_sources").update({ ingestion_lifecycle_state: "failed" }).eq("id", source_id);
-            await completeSyncRun(serviceClient, syncRun.id, source_id, 0, 0, 0, 1, 1, 0, "All AI providers exhausted (credits/auth)", "failed");
+            await serviceClient.from("canon_sources").update({ ingestion_lifecycle_state: "failed" }).eq("id", source_id).eq("organization_id", orgId);
+            await completeSyncRun(serviceClient, syncRun.id, source_id, orgId, 0, 0, 0, 1, 1, 0, "All AI providers exhausted (credits/auth)", "failed");
             return errorResponse("Créditos de IA esgotados em todos os provedores. Tente novamente mais tarde.", 402, req);
           }
 
           if (!llmResp.ok) {
             const errText = await llmResp.text();
             console.error("LLM error:", llmResp.status, errText);
-            await serviceClient.from("canon_sources").update({ ingestion_lifecycle_state: "failed" }).eq("id", source_id);
+            await serviceClient.from("canon_sources").update({ ingestion_lifecycle_state: "failed" }).eq("id", source_id).eq("organization_id", orgId);
             if (llmResp.status === 429) {
-              await completeSyncRun(serviceClient, syncRun.id, source_id, 0, 0, 0, 1, 1, 0, "Rate limited by AI provider", "failed");
+              await completeSyncRun(serviceClient, syncRun.id, source_id, orgId, 0, 0, 0, 1, 1, 0, "Rate limited by AI provider", "failed");
               return errorResponse("Rate limited, please try again later", 429, req);
             }
-            await completeSyncRun(serviceClient, syncRun.id, source_id, 0, 0, 0, 1, 1, 0, `LLM error: ${llmResp.status}`, "failed");
+            await completeSyncRun(serviceClient, syncRun.id, source_id, orgId, 0, 0, 0, 1, 1, 0, `LLM error: ${llmResp.status}`, "failed");
             return errorResponse("Pattern extraction failed", 502, req);
           }
 
-          await serviceClient.from("canon_sources").update({ ingestion_lifecycle_state: "classified" }).eq("id", source_id);
-          await serviceClient.from("canon_source_sync_runs").update({ lifecycle_state: "classified" }).eq("id", syncRun.id);
+          await serviceClient.from("canon_sources").update({ ingestion_lifecycle_state: "classified" }).eq("id", source_id).eq("organization_id", orgId);
+          await serviceClient.from("canon_source_sync_runs").update({ lifecycle_state: "classified" }).eq("id", syncRun.id).eq("organization_id", orgId);
 
           const llmData = await llmResp.json();
           let patterns: any[] = [];
@@ -338,7 +338,7 @@ Return ONLY a valid JSON array, no other text.`,
           }
 
           if (patterns.length === 0) {
-            await completeSyncRun(serviceClient, syncRun.id, source_id, 0, 0, 0, 1, 1, 0, "No patterns extracted", "classified");
+            await completeSyncRun(serviceClient, syncRun.id, source_id, orgId, 0, 0, 0, 1, 1, 0, "No patterns extracted", "classified");
             return jsonResponse({ success: true, candidates_created: 0, message: "No patterns extracted" }, 200, req);
           }
 
@@ -390,8 +390,8 @@ Return ONLY a valid JSON array, no other text.`,
             }
           }
 
-          await serviceClient.from("canon_sources").update({ ingestion_lifecycle_state: "candidate_generated" }).eq("id", source_id);
-          await completeSyncRun(serviceClient, syncRun.id, source_id, patterns.length, accepted, rejected, 1, 1, rejected,
+          await serviceClient.from("canon_sources").update({ ingestion_lifecycle_state: "candidate_generated" }).eq("id", source_id).eq("organization_id", orgId);
+          await completeSyncRun(serviceClient, syncRun.id, source_id, orgId, patterns.length, accepted, rejected, 1, 1, rejected,
             `Extracted ${patterns.length} patterns, ${accepted} new candidates created, ${rejected} duplicates skipped`, "candidate_generated");
 
           await logSecurityAudit(serviceClient, {
@@ -412,8 +412,8 @@ Return ONLY a valid JSON array, no other text.`,
 
         } catch (innerErr) {
           console.error("Ingestion error:", innerErr);
-          await serviceClient.from("canon_sources").update({ ingestion_lifecycle_state: "failed" }).eq("id", source_id);
-          await completeSyncRun(serviceClient, syncRun.id, source_id, 0, 0, 0, 0, 0, 0, `Error: ${innerErr.message}`, "failed");
+          await serviceClient.from("canon_sources").update({ ingestion_lifecycle_state: "failed" }).eq("id", source_id).eq("organization_id", orgId);
+          await completeSyncRun(serviceClient, syncRun.id, source_id, orgId, 0, 0, 0, 0, 0, 0, `Error: ${innerErr.message}`, "failed");
           throw innerErr;
         }
       }
@@ -499,7 +499,7 @@ Return ONLY a valid JSON array, no other text.`,
 });
 
 async function completeSyncRun(
-  supabase: any, runId: string, sourceId: string,
+  supabase: any, runId: string, sourceId: string, orgId: string,
   found: number, accepted: number, rejected: number,
   docsFetched: number, chunksCreated: number, dupsSkipped: number,
   notes: string, lifecycleState: string = "candidate_generated"
@@ -515,10 +515,10 @@ async function completeSyncRun(
     duplicates_skipped: dupsSkipped,
     sync_notes: notes,
     completed_at: new Date().toISOString(),
-  }).eq("id", runId);
+  }).eq("id", runId).eq("organization_id", orgId);
 
   await supabase.from("canon_sources").update({
     last_synced_at: new Date().toISOString(),
     ingestion_status: accepted > 0 ? "ingested" : "pending",
-  }).eq("id", sourceId);
+  }).eq("id", sourceId).eq("organization_id", orgId);
 }

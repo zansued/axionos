@@ -68,7 +68,8 @@ async function handleComputeProfile(sb: any, params: any) {
   if (existing && existing.length > 0) {
     const { error } = await sb.from('tenant_operating_profiles')
       .update({ ...profile, observed_profile: profile, updated_at: new Date().toISOString() })
-      .eq('id', existing[0].id);
+      .eq('id', existing[0].id)
+      .eq('organization_id', organization_id);
     if (error) return json({ error: error.message }, 500);
     return json({ success: true, profile_id: existing[0].id, profile });
   } else {
@@ -95,7 +96,8 @@ async function handleCompare(sb: any, params: any) {
   // Update divergence score
   await sb.from('tenant_operating_profiles')
     .update({ divergence_score: result.divergence_score, updated_at: new Date().toISOString() })
-    .eq('id', data.id);
+    .eq('id', data.id)
+    .eq('organization_id', organization_id);
 
   // Record conflicts
   for (const c of result.conflicts.filter(c => c.severity === 'high')) {
@@ -141,7 +143,7 @@ async function handleAdjust(sb: any, params: any) {
         delta: r.delta, reason: r.reason,
       });
     }
-    await sb.from('tenant_operating_profiles').update(update).eq('id', profile.id);
+    await sb.from('tenant_operating_profiles').update(update).eq('id', profile.id).eq('organization_id', organization_id);
   }
 
   return json({ success: true, adjustments_applied: applied.length, results });
@@ -166,7 +168,8 @@ async function handleReview(sb: any, params: any) {
   if (review_status === 'approved') {
     await sb.from('tenant_operating_profiles')
       .update({ profile_status: 'approved', reviewed_by: reviewer_id || 'operator', approved_at: new Date().toISOString() })
-      .eq('id', profile_id);
+      .eq('id', profile_id)
+      .eq('organization_id', organization_id);
   }
 
   return json({ success: true, review_id: data.id });

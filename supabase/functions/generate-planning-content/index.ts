@@ -54,10 +54,24 @@ Deno.serve(async (req) => {
 
     // Mark session as generating
     const fieldName = type === "prd" ? "prd_content" : "architecture_content";
-    await serviceClient
-      .from("planning_sessions")
-      .update({ [fieldName]: "⏳ Gerando..." })
-      .eq("id", sessionId);
+    const updateSessionField = async (value: string) => {
+      if (session.organization_id) {
+        await serviceClient
+          .from("planning_sessions")
+          .update({ [fieldName]: value })
+          .eq("id", sessionId)
+          .eq("organization_id", session.organization_id);
+      } else {
+        await serviceClient
+          .from("planning_sessions")
+          .update({ [fieldName]: value })
+          .eq("id", sessionId)
+          .is("organization_id", null)
+          .eq("user_id", session.user_id);
+      }
+    };
+
+    await updateSessionField("⏳ Gerando...");
 
     // Build prompt
     let prompt: string;
@@ -100,18 +114,12 @@ Inclua:
         const content = await callAI(apiKey, prompt, `planning-${type}`);
 
         // Save final content to DB
-        await serviceClient
-          .from("planning_sessions")
-          .update({ [fieldName]: content || "⚠️ Geração vazia" })
-          .eq("id", sessionId);
+        await updateSessionField(content || "⚠️ Geração vazia");
 
         console.log(`[generate-planning-content] ${type} generated for session ${sessionId} (${content.length} chars)`);
       } catch (e) {
         console.error("[generate-planning-content] Background error:", e);
-        await serviceClient
-          .from("planning_sessions")
-          .update({ [fieldName]: `❌ Erro: ${e instanceof Error ? e.message : "desconhecido"}` })
-          .eq("id", sessionId);
+        await updateSessionField(`❌ Erro: ${e instanceof Error ? e.message : "desconhecido"}`);
       }
     })();
 

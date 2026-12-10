@@ -172,7 +172,7 @@ Deno.serve(async (req) => {
         if (error) throw error;
         // Update candidate review_status
         if (verdict === "approved" || verdict === "rejected") {
-          await sc.from("canon_learning_candidates").update({ review_status: verdict, reviewed_by: reviewer || "system", review_notes: notes || "" }).eq("id", candidateId);
+          await sc.from("canon_learning_candidates").update({ review_status: verdict, reviewed_by: reviewer || "system", review_notes: notes || "" }).eq("id", candidateId).eq("organization_id", organizationId);
         }
         result = { review: data };
         break;

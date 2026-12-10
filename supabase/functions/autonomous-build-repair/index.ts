@@ -26,6 +26,7 @@ import {
 import { recordRepairEvidence } from "../_shared/repair/repair-evidence-recorder.ts";
 import { normalizeErrorSignature } from "../_shared/repair/error-signature-normalizer.ts";
 import { evaluateSecurityRules, PIPELINE_SECURITY_RULES, buildMatcherLogEntry, type MatchInput } from "../_shared/contracts/security-matcher.schema.ts";
+import { decryptSecret } from "../_shared/token-crypto.ts";
 
 // ═══════════════════════════════════════════════
 // TYPES
@@ -1487,13 +1488,14 @@ ${brainContext.slice(0, 2000)}`,
       .eq("organization_id", ctx.organizationId).eq("status", "active")
       .order("updated_at", { ascending: false }).limit(1);
     const conn = gitConns?.[0];
+    const githubToken = await decryptSecret(conn?.github_token);
 
-    if (!conn?.github_token || !conn.repo_owner || !conn.repo_name) {
+    if (!githubToken || !conn?.repo_owner || !conn.repo_name) {
       throw new Error("GitHub connection required for Build Repair");
     }
 
     const ghHeaders = {
-      Authorization: `Bearer ${conn.github_token}`,
+      Authorization: `Bearer ${githubToken}`,
       Accept: "application/vnd.github.v3+json",
       "Content-Type": "application/json",
     };

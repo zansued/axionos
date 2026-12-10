@@ -2,6 +2,7 @@ import { bootstrapPipeline } from "../_shared/pipeline-bootstrap.ts";
 import { jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { pipelineLog, updateInitiative, createJob, completeJob, failJob } from "../_shared/pipeline-helpers.ts";
 import { sanitizePackageJson, DETERMINISTIC_FILES } from "../_shared/code-sanitizers.ts";
+import { decryptSecret } from "../_shared/token-crypto.ts";
 
 /**
  * Runtime Validation — Real tsc + vite build via GitHub Actions
@@ -43,12 +44,13 @@ Deno.serve(async (req) => {
       .limit(1);
 
     const conn = gitConns?.[0];
-    if (!conn?.github_token || !conn?.repo_owner) {
+    const githubToken = await decryptSecret(conn?.github_token);
+    if (!githubToken || !conn?.repo_owner) {
       throw new Error("Conexão Git ativa necessária para Runtime Validation. Configure em Connections.");
     }
 
     const ghHeaders = {
-      Authorization: `Bearer ${conn.github_token}`,
+      Authorization: `Bearer ${githubToken}`,
       Accept: "application/vnd.github.v3+json",
       "Content-Type": "application/json",
     };
@@ -284,7 +286,7 @@ Deno.serve(async (req) => {
     if (treeItems.length === 0) {
       // Log what we tried to push for debugging
       console.error("All blobs failed. Files attempted:", fileEntries.map(f => f.path));
-      console.error("Repo:", `${owner}/${repo}`, "Token length:", conn.github_token?.length);
+      console.error("Repo:", `${owner}/${repo}`, "Has token:", Boolean(githubToken));
       throw new Error(`Nenhum blob criado — ${fileEntries.length} arquivos falharam. Verifique permissões do token GitHub.`);
     }
 

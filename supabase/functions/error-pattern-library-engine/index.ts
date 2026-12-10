@@ -173,7 +173,7 @@ Deno.serve(async (req) => {
           };
 
           if (existing?.length) {
-            await sc.from("error_patterns").update(patternData).eq("id", existing[0].id);
+            await sc.from("error_patterns").update(patternData).eq("id", existing[0].id).eq("organization_id", organization_id);
             patternsUpdated++;
           } else {
             await sc.from("error_patterns").insert(patternData);
@@ -235,7 +235,7 @@ Deno.serve(async (req) => {
           };
 
           if (existing?.length) {
-            await sc.from("strategy_effectiveness").update(seData).eq("id", existing[0].id);
+            await sc.from("strategy_effectiveness").update(seData).eq("id", existing[0].id).eq("organization_id", organization_id);
           } else {
             await sc.from("strategy_effectiveness").insert(seData);
           }

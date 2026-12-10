@@ -12,6 +12,7 @@ import type { PublishConfirmation } from "../_shared/contracts/publish-confirmat
 import { buildPublishError, sanitizeFileEntries, persistReview, generateCIWorkflow, type FileEntry } from "../_shared/publish-helpers.ts";
 import { atomicGitHubPush } from "../_shared/publish-github.ts";
 import { collectInitiativeBundle, ESSENTIAL_CRITICAL_FILES } from "../_shared/artifact-bundle-collector.ts";
+import { decryptSecret } from "../_shared/token-crypto.ts";
 
 /**
  * Camada 6 — Release
@@ -50,7 +51,15 @@ Deno.serve(async (req) => {
     if (!selectedConn) {
       return notFoundOrForbiddenResponse("Git connection", req);
     }
-    resolvedGithubToken = selectedConn.github_token;
+    try {
+      resolvedGithubToken = await decryptSecret(selectedConn.github_token);
+    } catch (decErr) {
+      console.error("Failed to decrypt selected git_connection token:", decErr);
+      return errorResponse(buildPublishError(
+        "auth", "github_token",
+        "Não foi possível descriptografar o token GitHub no servidor."
+      ), 500, req);
+    }
     resolvedOwner = resolvedOwner || selectedConn.repo_owner;
     resolvedRepo = resolvedRepo || selectedConn.repo_name;
     resolvedBaseBranch = base_branch || selectedConn.default_branch || "main";
@@ -62,7 +71,17 @@ Deno.serve(async (req) => {
       .order("updated_at", { ascending: false }).limit(1);
     const fallbackConn = gitConns?.[0];
     if (fallbackConn) {
-      resolvedGithubToken = resolvedGithubToken || fallbackConn.github_token;
+      if (!resolvedGithubToken) {
+        try {
+          resolvedGithubToken = await decryptSecret(fallbackConn.github_token);
+        } catch (decErr) {
+          console.error("Failed to decrypt fallback git_connection token:", decErr);
+          return errorResponse(buildPublishError(
+            "auth", "github_token",
+            "Não foi possível descriptografar o token GitHub no servidor."
+          ), 500, req);
+        }
+      }
       resolvedOwner = resolvedOwner || fallbackConn.repo_owner;
       resolvedRepo = resolvedRepo || fallbackConn.repo_name;
       resolvedBaseBranch = base_branch || fallbackConn.default_branch || "main";

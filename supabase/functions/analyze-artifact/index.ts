@@ -108,7 +108,7 @@ Responda APENAS com JSON:
       const confidence = analysis.confidence || 0;
 
       if (analysis.verdict === "approve" && confidence >= 70) {
-        await serviceClient.from("agent_outputs").update({ status: "approved" }).eq("id", artifactId);
+        await serviceClient.from("agent_outputs").update({ status: "approved" }).eq("id", artifactId).eq("organization_id", artifact.organization_id);
         await serviceClient.from("artifact_reviews").insert({
           output_id: artifactId, reviewer_id: user.id, action: "auto_approved",
           previous_status: artifact.status, new_status: "approved",
@@ -116,7 +116,7 @@ Responda APENAS com JSON:
         });
         autoDecision = { action: "auto_approved", new_status: "approved" };
       } else if (analysis.verdict === "reject" && confidence >= 60) {
-        await serviceClient.from("agent_outputs").update({ status: "rejected" }).eq("id", artifactId);
+        await serviceClient.from("agent_outputs").update({ status: "rejected" }).eq("id", artifactId).eq("organization_id", artifact.organization_id);
         await serviceClient.from("artifact_reviews").insert({
           output_id: artifactId, reviewer_id: user.id, action: "auto_rejected",
           previous_status: artifact.status, new_status: "rejected",
@@ -124,7 +124,7 @@ Responda APENAS com JSON:
         });
         autoDecision = { action: "auto_rejected", new_status: "rejected" };
       } else if (analysis.verdict === "request_changes") {
-        await serviceClient.from("agent_outputs").update({ status: "pending_review" }).eq("id", artifactId);
+        await serviceClient.from("agent_outputs").update({ status: "pending_review" }).eq("id", artifactId).eq("organization_id", artifact.organization_id);
         await serviceClient.from("artifact_reviews").insert({
           output_id: artifactId, reviewer_id: user.id, action: "ai_request_changes",
           previous_status: artifact.status, new_status: "pending_review",

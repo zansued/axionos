@@ -139,7 +139,7 @@ Deno.serve(async (req) => {
       const transition = validateReviewTransition(rec.status, "reviewed");
       if (!transition.valid) return errorResponse(transition.reason, 400);
 
-      await sc.from("engineering_advisory_recommendations").update({ status: "reviewed" }).eq("id", body.recommendation_id);
+      await sc.from("engineering_advisory_recommendations").update({ status: "reviewed" }).eq("id", body.recommendation_id).eq("organization_id", organization_id);
       const review = buildReview({ recommendation_id: body.recommendation_id, review_status: "reviewed", review_notes: body.notes });
       await sc.from("engineering_advisory_reviews").insert({ ...review, organization_id });
       return jsonResponse({ success: true });
@@ -154,7 +154,7 @@ Deno.serve(async (req) => {
       const transition = validateReviewTransition(rec.status, "accepted");
       if (!transition.valid) return errorResponse(transition.reason, 400);
 
-      await sc.from("engineering_advisory_recommendations").update({ status: "accepted" }).eq("id", body.recommendation_id);
+      await sc.from("engineering_advisory_recommendations").update({ status: "accepted" }).eq("id", body.recommendation_id).eq("organization_id", organization_id);
       const review = buildReview({ recommendation_id: body.recommendation_id, review_status: "accepted", review_notes: body.notes });
       await sc.from("engineering_advisory_reviews").insert({ ...review, organization_id });
       return jsonResponse({ success: true });
@@ -169,7 +169,7 @@ Deno.serve(async (req) => {
       const transition = validateReviewTransition(rec.status, "rejected");
       if (!transition.valid) return errorResponse(transition.reason, 400);
 
-      await sc.from("engineering_advisory_recommendations").update({ status: "rejected" }).eq("id", body.recommendation_id);
+      await sc.from("engineering_advisory_recommendations").update({ status: "rejected" }).eq("id", body.recommendation_id).eq("organization_id", organization_id);
       const review = buildReview({ recommendation_id: body.recommendation_id, review_status: "rejected", review_notes: body.notes, review_reason_codes: body.reason_codes });
       await sc.from("engineering_advisory_reviews").insert({ ...review, organization_id });
       return jsonResponse({ success: true });
@@ -184,7 +184,7 @@ Deno.serve(async (req) => {
       const transition = validateReviewTransition(rec.status, "dismissed");
       if (!transition.valid) return errorResponse(transition.reason, 400);
 
-      await sc.from("engineering_advisory_recommendations").update({ status: "dismissed" }).eq("id", body.recommendation_id);
+      await sc.from("engineering_advisory_recommendations").update({ status: "dismissed" }).eq("id", body.recommendation_id).eq("organization_id", organization_id);
       const review = buildReview({ recommendation_id: body.recommendation_id, review_status: "dismissed", review_notes: body.notes });
       await sc.from("engineering_advisory_reviews").insert({ ...review, organization_id });
       return jsonResponse({ success: true });
@@ -199,7 +199,7 @@ Deno.serve(async (req) => {
       const transition = validateReviewTransition(rec.status, "implemented");
       if (!transition.valid) return errorResponse(transition.reason, 400);
 
-      await sc.from("engineering_advisory_recommendations").update({ status: "implemented" }).eq("id", body.recommendation_id);
+      await sc.from("engineering_advisory_recommendations").update({ status: "implemented" }).eq("id", body.recommendation_id).eq("organization_id", organization_id);
       const review = buildReview({ recommendation_id: body.recommendation_id, review_status: "implemented", review_notes: body.notes, linked_changes: body.linked_changes });
       await sc.from("engineering_advisory_reviews").insert({ ...review, organization_id });
       return jsonResponse({ success: true });

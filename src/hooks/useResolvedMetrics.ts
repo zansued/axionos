@@ -23,8 +23,47 @@ export interface OrgPipelineJobSample {
   created_at: string;
 }
 
+export type PlatformHealthStatus = "healthy" | "warning" | "critical" | "idle";
+
+interface HealthCheckPayload {
+  status?: string;
+  checks?: {
+    database?: {
+      status?: string;
+      latency_ms?: number;
+    };
+  };
+  timestamp?: string;
+  total_latency_ms?: number;
+}
+
+export interface PlatformHealthProbe {
+  status: "healthy" | "degraded" | "unhealthy";
+  latencyMs: number;
+  dbLatencyMs?: number;
+  checkedAt: string;
+}
+
 const THROUGHPUT_WINDOW_DAYS = 14;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+function isHealthCheckStatus(value: unknown): value is "healthy" | "degraded" | "unhealthy" {
+  return value === "healthy" || value === "degraded" || value === "unhealthy";
+}
+
+function mapProbeToHealthStatus(probe: PlatformHealthProbe | null | undefined): PlatformHealthStatus {
+  if (!probe) return "idle";
+  if (probe.status === "healthy") return "healthy";
+  if (probe.status === "degraded") return "warning";
+  return "critical";
+}
+
+function formatHealthUptimeLabel(probe: PlatformHealthProbe | null | undefined): string {
+  if (!probe) return "—";
+  if (probe.status === "healthy") return "Online";
+  if (probe.status === "degraded") return "Degraded";
+  return "Offline";
+}
 
 export function useOrgRecentPipelineJobs(orgId: string | undefined) {
   return useQuery<OrgPipelineJobSample[]>({
@@ -86,12 +125,82 @@ export function useResolvedMetrics() {
     },
   });
 
+  const {
+    data: healthProbe,
+    isLoading: healthLoading,
+    dataUpdatedAt: healthUpdatedAt,
+  } = useQuery<PlatformHealthProbe | null>({
+    queryKey: ["platform-health-check"],
+    staleTime: 60_000,
+    refetchInterval: 120_000,
+    retry: 0,
+    refetchOnWindowFocus: false,
+    queryFn: async (): Promise<PlatformHealthProbe | null> => {
+      const started = performance.now();
+      try {
+        const { data, error } = await supabase.functions.invoke<HealthCheckPayload>("health-check");
+        const measuredMs = Math.max(1, Math.round(performance.now() - started));
+
+        let payload: HealthCheckPayload | null = data ?? null;
+
+        if (error) {
+          // HTTP 503 from health-check carries a structured unhealthy JSON payload in error.context
+          const ctx = (error as { context?: unknown }).context;
+          if (ctx instanceof Response) {
+            try {
+              const parsed = (await ctx.clone().json()) as unknown;
+              if (parsed && typeof parsed === "object" && "status" in parsed) {
+                payload = parsed as HealthCheckPayload;
+              }
+            } catch {
+              // Ignore non-JSON bodies and treat probe as unreachable
+            }
+          }
+          if (!payload) {
+            return null;
+          }
+        }
+
+        if (!payload || !isHealthCheckStatus(payload.status)) {
+          return null;
+        }
+
+        const serverLatency =
+          typeof payload.total_latency_ms === "number" && Number.isFinite(payload.total_latency_ms)
+            ? Math.max(0, Math.round(payload.total_latency_ms))
+            : null;
+        const dbLatencyMs =
+          typeof payload.checks?.database?.latency_ms === "number" &&
+          Number.isFinite(payload.checks.database.latency_ms)
+            ? Math.max(0, Math.round(payload.checks.database.latency_ms))
+            : undefined;
+        const latencyMs = serverLatency !== null ? serverLatency : measuredMs;
+        const checkedAt =
+          typeof payload.timestamp === "string" && payload.timestamp.trim()
+            ? payload.timestamp
+            : new Date().toISOString();
+
+        return {
+          status: payload.status,
+          latencyMs,
+          dbLatencyMs,
+          checkedAt,
+        };
+      } catch {
+        return null;
+      }
+    },
+  });
+
   // Stable baseline timestamp so useMemo never invalidates on every render
   const stableFallbackTs = useMemo(() => new Date().toISOString(), []);
   const kpisTs = kpisUpdatedAt ? new Date(kpisUpdatedAt).toISOString() : stableFallbackTs;
   const productTs = productUpdatedAt ? new Date(productUpdatedAt).toISOString() : stableFallbackTs;
   const jobsTs = jobsUpdatedAt ? new Date(jobsUpdatedAt).toISOString() : stableFallbackTs;
   const approvalsTs = approvalsUpdatedAt ? new Date(approvalsUpdatedAt).toISOString() : stableFallbackTs;
+  const healthTs = healthProbe?.checkedAt
+    ?? (healthUpdatedAt ? new Date(healthUpdatedAt).toISOString() : stableFallbackTs);
+  const healthStatus = mapProbeToHealthStatus(healthProbe);
 
   const throughputSummary = useMemo(() => {
     if (!recentJobs) {
@@ -139,9 +248,17 @@ export function useResolvedMetrics() {
   const metrics = useMemo<Metric[]>(() => {
     return resolveMetrics([
       // ── Execution Telemetry ──
-      // External runtime monitors not connected yet — never fabricate numbers
-      { key: "system_uptime", value: "—", updatedAt: stableFallbackTs },
-      { key: "system_latency", value: "—", updatedAt: stableFallbackTs },
+      // Live runtime health & latency from /functions/v1/health-check probe
+      {
+        key: "system_uptime",
+        value: formatHealthUptimeLabel(healthProbe),
+        updatedAt: healthTs,
+      },
+      {
+        key: "system_latency",
+        value: healthProbe ? `${healthProbe.latencyMs}ms` : "—",
+        updatedAt: healthTs,
+      },
       { key: "last_incident", value: "—", updatedAt: stableFallbackTs },
       {
         key: "pipeline_success_rate",
@@ -258,10 +375,12 @@ export function useResolvedMetrics() {
     product,
     throughputSummary,
     pendingApprovalsCount,
+    healthProbe,
     kpisTs,
     productTs,
     jobsTs,
     approvalsTs,
+    healthTs,
     stableFallbackTs,
   ]);
 
@@ -289,6 +408,9 @@ export function useResolvedMetrics() {
     getMetric,
     getByLayer,
     mockMetrics,
+    healthStatus,
+    healthLoading,
+    healthProbe: healthProbe ?? null,
     loading: !kpis && !product,
   };
 }

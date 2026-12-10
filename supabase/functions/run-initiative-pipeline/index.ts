@@ -8,6 +8,7 @@ import { enforceUsageLimits } from "../_shared/usage-limit-enforcer.ts";
 import { handleCors, errorResponse, notFoundOrForbiddenResponse } from "../_shared/cors.ts";
 import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 import { assertSafeExternalUrl, isValidUuid } from "../_shared/url-safety.ts";
+import { decryptSecret } from "../_shared/token-crypto.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -2052,7 +2053,7 @@ Retorne o output COMPLETO corrigido. Sem markdown wrapping, sem explicações ex
 
         const fallbackConn = gitConns?.[0];
         if (fallbackConn) {
-          resolvedGithubToken = resolvedGithubToken || fallbackConn.github_token;
+          resolvedGithubToken = resolvedGithubToken || (await decryptSecret(fallbackConn.github_token));
           resolvedOwner = resolvedOwner || fallbackConn.repo_owner;
           resolvedRepo = resolvedRepo || fallbackConn.repo_name;
           resolvedBaseBranch = base_branch || fallbackConn.default_branch || "main";
@@ -2685,9 +2686,10 @@ Just output the raw modified code.`,
           .limit(1);
 
         const gitConn = gitConns?.[0];
-        if (gitConn?.github_token) {
+        const fastModifyGitToken = await decryptSecret(gitConn?.github_token);
+        if (gitConn && fastModifyGitToken) {
           const ghHeaders = {
-            Authorization: `Bearer ${gitConn.github_token}`,
+            Authorization: `Bearer ${fastModifyGitToken}`,
             Accept: "application/vnd.github.v3+json",
             "Content-Type": "application/json",
           };
@@ -2944,9 +2946,10 @@ Return format:
           .limit(1);
 
         const gitConn = gitConns?.[0];
-        if (gitConn?.github_token && fixes.length > 0) {
+        const fullReviewGitToken = await decryptSecret(gitConn?.github_token);
+        if (gitConn && fullReviewGitToken && fixes.length > 0) {
           const ghHeaders = {
-            Authorization: `Bearer ${gitConn.github_token}`,
+            Authorization: `Bearer ${fullReviewGitToken}`,
             Accept: "application/vnd.github.v3+json",
             "Content-Type": "application/json",
           };

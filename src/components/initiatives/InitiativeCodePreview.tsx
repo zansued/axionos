@@ -46,6 +46,59 @@ interface TreeNode {
   file?: CodeFile;
 }
 
+interface ReviewFixItem {
+  file_path: string;
+  is_new?: boolean;
+}
+
+interface FullReviewResult {
+  diagnosis?: string;
+  files_analyzed?: number;
+  files_modified?: number;
+  files_committed?: number;
+  fixes?: ReviewFixItem[];
+  pr_url?: string;
+}
+
+interface FastModifyResult {
+  files_modified?: number;
+  pr_url?: string;
+}
+
+interface PublishDeployResult {
+  files_committed?: number;
+}
+
+interface GitConnectionSafeItem {
+  id: string;
+  repo_owner: string;
+  repo_name: string;
+  default_branch: string;
+  has_token?: boolean;
+}
+
+interface GitConnectionsSafeClient {
+  from(table: "git_connections_safe"): {
+    select(columns: string): {
+      eq(column: string, value: string): {
+        eq(column: string, value: string): Promise<{
+          data: GitConnectionSafeItem[] | null;
+          error: { message: string } | null;
+        }>;
+      };
+    };
+  };
+}
+
+function getErrorMessage(error: unknown, fallback = "Erro inesperado"): string {
+  if (error instanceof Error && error.message) return error.message;
+  if (error && typeof error === "object" && "message" in error) {
+    const msg = (error as { message?: unknown }).message;
+    if (typeof msg === "string" && msg) return msg;
+  }
+  return fallback;
+}
+
 function buildTree(files: CodeFile[]): TreeNode {
   const root: TreeNode = { name: "", path: "", children: [] };
 
@@ -175,7 +228,7 @@ export function InitiativeCodePreview({ initiativeId, organizationId }: Initiati
   const [reviewOpen, setReviewOpen] = useState(false);
   const [reviewPrompt, setReviewPrompt] = useState("");
   const [isReviewing, setIsReviewing] = useState(false);
-  const [reviewResult, setReviewResult] = useState<any>(null);
+  const [reviewResult, setReviewResult] = useState<FullReviewResult | null>(null);
   const [isDeploying, setIsDeploying] = useState(false);
   const [deployDialogOpen, setDeployDialogOpen] = useState(false);
   const [selectedGitConnId, setSelectedGitConnId] = useState<string>("");
@@ -196,15 +249,16 @@ export function InitiativeCodePreview({ initiativeId, organizationId }: Initiati
     enabled: !!initiativeId,
   });
 
-  const { data: gitConnections = [] } = useQuery({
+  const { data: gitConnections = [] } = useQuery<GitConnectionSafeItem[]>({
     queryKey: ["git-connections", organizationId],
     queryFn: async () => {
-      const { data } = await (supabase as any)
+      const safeClient = supabase as unknown as GitConnectionsSafeClient;
+      const { data } = await safeClient
         .from("git_connections_safe")
         .select("id, repo_owner, repo_name, default_branch, has_token, status, provider, workspace_id, created_at")
         .eq("organization_id", organizationId)
         .eq("status", "active");
-      return (data || []) as Array<{ id: string; repo_owner: string; repo_name: string; default_branch: string; has_token?: boolean }>;
+      return data ?? [];
     },
     enabled: !!organizationId,
   });
@@ -342,11 +396,11 @@ export function InitiativeCodePreview({ initiativeId, organizationId }: Initiati
       });
 
       if (!resp.ok) {
-        const err = await resp.json().catch(() => ({ error: "Erro" }));
+        const err = (await resp.json().catch(() => ({ error: "Erro" }))) as { error?: string };
         throw new Error(err.error || `Erro ${resp.status}`);
       }
 
-      const result = await resp.json();
+      const result = (await resp.json()) as FullReviewResult;
       setReviewResult(result);
       queryClient.invalidateQueries({ queryKey: ["initiative-code-files", initiativeId] });
       queryClient.invalidateQueries({ queryKey: ["initiatives"] });
@@ -355,8 +409,8 @@ export function InitiativeCodePreview({ initiativeId, organizationId }: Initiati
         title: "Revisão concluída! ✅",
         description: `${result.files_modified || 0} arquivo(s) corrigido(s). ${result.pr_url ? "PR criado no GitHub." : ""}`,
       });
-    } catch (e: any) {
-      toast({ variant: "destructive", title: "Erro na revisão", description: e.message });
+    } catch (e: unknown) {
+      toast({ variant: "destructive", title: "Erro na revisão", description: getErrorMessage(e) });
     } finally {
       setIsReviewing(false);
     }
@@ -384,16 +438,19 @@ export function InitiativeCodePreview({ initiativeId, organizationId }: Initiati
           },
         }),
       });
-      if (!resp.ok) { const err = await resp.json().catch(() => ({ error: "Erro" })); throw new Error(err.error || `Erro ${resp.status}`); }
-      const result = await resp.json();
+      if (!resp.ok) {
+        const err = (await resp.json().catch(() => ({ error: "Erro" }))) as { error?: string };
+        throw new Error(err.error || `Erro ${resp.status}`);
+      }
+      const result = (await resp.json()) as FastModifyResult;
       queryClient.invalidateQueries({ queryKey: ["initiative-code-files", initiativeId] });
       queryClient.invalidateQueries({ queryKey: ["initiatives"] });
       queryClient.invalidateQueries({ queryKey: ["initiative-jobs"] });
       toast({ title: "Modificação concluída! ✅", description: `${result.files_modified || 1} arquivo(s) atualizado(s). ${result.pr_url ? "PR atualizado no GitHub." : ""}` });
       setModifyOpen(false);
       setModifyPrompt("");
-    } catch (e: any) {
-      toast({ variant: "destructive", title: "Erro", description: e.message });
+    } catch (e: unknown) {
+      toast({ variant: "destructive", title: "Erro", description: getErrorMessage(e) });
     } finally {
       setIsModifying(false);
     }
@@ -418,7 +475,7 @@ export function InitiativeCodePreview({ initiativeId, organizationId }: Initiati
     setIsDeploying(true);
     setDeployDialogOpen(false);
     try {
-      const { data: result, error } = await supabase.functions.invoke("pipeline-publish", {
+      const { data: result, error } = await supabase.functions.invoke<PublishDeployResult>("pipeline-publish", {
         body: {
           initiativeId,
           connection_id: conn.id,
@@ -430,7 +487,7 @@ export function InitiativeCodePreview({ initiativeId, organizationId }: Initiati
 
       if (error) {
         let message = error.message || "Erro ao publicar";
-        const context = (error as any)?.context;
+        const context = (error as { context?: { json?: () => Promise<{ error?: string }> } }).context;
         if (context && typeof context.json === "function") {
           const errJson = await context.json().catch(() => null);
           if (errJson?.error) message = errJson.error;
@@ -440,9 +497,9 @@ export function InitiativeCodePreview({ initiativeId, organizationId }: Initiati
 
       queryClient.invalidateQueries({ queryKey: ["initiatives"] });
       queryClient.invalidateQueries({ queryKey: ["initiative-jobs"] });
-      toast({ title: "Deploy realizado! 🚀", description: `${result.files_committed || 0} arquivo(s) commitados em ${conn.repo_owner}/${conn.repo_name}.` });
-    } catch (e: any) {
-      toast({ variant: "destructive", title: "Erro no deploy", description: e.message });
+      toast({ title: "Deploy realizado! 🚀", description: `${result?.files_committed || 0} arquivo(s) commitados em ${conn.repo_owner}/${conn.repo_name}.` });
+    } catch (e: unknown) {
+      toast({ variant: "destructive", title: "Erro no deploy", description: getErrorMessage(e) });
     } finally {
       setIsDeploying(false);
     }
@@ -692,10 +749,10 @@ export function InitiativeCodePreview({ initiativeId, organizationId }: Initiati
               <div className="text-xs text-muted-foreground">
                 {reviewResult.files_analyzed} arquivos analisados · {reviewResult.files_modified} corrigidos · {reviewResult.files_committed} commitados
               </div>
-              {reviewResult.fixes?.length > 0 && (
+              {reviewResult.fixes && reviewResult.fixes.length > 0 && (
                 <div className="space-y-1">
                   <span className="text-xs font-medium">Arquivos corrigidos:</span>
-                  {reviewResult.fixes.map((fix: any, i: number) => (
+                  {reviewResult.fixes.map((fix, i) => (
                     <div key={i} className="flex items-center gap-2 text-xs">
                       <CheckCircle2 className="h-3 w-3 text-green-400 shrink-0" />
                       <span className="font-mono text-foreground/70">{fix.file_path}</span>
@@ -713,7 +770,7 @@ export function InitiativeCodePreview({ initiativeId, organizationId }: Initiati
           )}
           <DialogFooter>
             <Button variant="outline" onClick={() => setReviewOpen(false)}>Fechar</Button>
-            {reviewResult && reviewResult.files_modified > 0 && (
+            {reviewResult && (reviewResult.files_modified ?? 0) > 0 && (
               <Button
                 onClick={handleOpenDeployDialog}
                 disabled={isDeploying}

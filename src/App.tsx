@@ -28,6 +28,7 @@ const AcceptInvite = lazy(() => import("@/pages/AcceptInvite"));
 const ResetPassword = lazy(() => import("@/pages/ResetPassword"));
 const PrivacyPolicy = lazy(() => import("@/pages/PrivacyPolicy"));
 const TermsOfService = lazy(() => import("@/pages/TermsOfService"));
+const Pricing = lazy(() => import("@/pages/Pricing"));
 
 // ─── Config ─────────────────────────────────────────────────────────────────
 
@@ -72,10 +73,11 @@ const App = () => (
                           <KeyboardShortcutsManager />
                           <Suspense fallback={<PageLoadingFallback />}>
                             <Routes>
-                              {/* Auth, Invites, Legal & Landing */}
+                              {/* Auth, Invites, Legal, Pricing & Landing */}
                               <Route path="/auth" element={<AuthRoute><Auth /></AuthRoute>} />
                               <Route path="/reset-password" element={<ResetPassword />} />
                               <Route path="/invite/:token" element={<AcceptInvite />} />
+                              <Route path="/pricing" element={<Pricing />} />
                               <Route path="/privacy" element={<PrivacyPolicy />} />
                               <Route path="/terms" element={<TermsOfService />} />
                               <Route path="/" element={<Dashboard />} />

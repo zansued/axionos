@@ -144,7 +144,7 @@ Deno.serve(async (req) => {
           review_notes: review_notes || "Flagged as bad routing decision by operator.",
         }).select().single();
         if (error) throw error;
-        await supabase.from("agent_routing_decisions").update({ status: "flagged" }).eq("id", decision_id);
+        await supabase.from("agent_routing_decisions").update({ status: "flagged" }).eq("id", decision_id).eq("organization_id", orgId);
         return new Response(JSON.stringify({ success: true, review_event: data }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
       }
 

@@ -437,7 +437,7 @@ async function reviewSkill(sc: any, orgId: string, reviewerId: string, p: any) {
     skillUpdate.confidence = Math.max(0.1, (skill.confidence || 0.5) * 0.5);
   }
 
-  await sc.from("engineering_skills").update(skillUpdate).eq("id", skill_id);
+  await sc.from("engineering_skills").update(skillUpdate).eq("id", skill_id).eq("organization_id", orgId);
 
   // If all skills in a bundle are approved, promote the bundle
   if (verdict === "approved" && skill.bundle_id) {
@@ -449,7 +449,7 @@ async function reviewSkill(sc: any, orgId: string, reviewerId: string, p: any) {
 
     const allApproved = bundleSkills?.every((s: any) => s.lifecycle_status === "approved");
     if (allApproved) {
-      await sc.from("skill_bundles").update({ status: "active", updated_at: new Date().toISOString() }).eq("id", skill.bundle_id);
+      await sc.from("skill_bundles").update({ status: "active", updated_at: new Date().toISOString() }).eq("id", skill.bundle_id).eq("organization_id", orgId);
     }
   }
 
@@ -1027,7 +1027,8 @@ async function bindCapability(sc: any, orgId: string, userId: string, p: any) {
         capability_description: capability_description || null,
         metadata: { updated_by: userId, updated_at: new Date().toISOString(), basis: "manual_bind_sf4" },
       })
-      .eq("id", existing.id);
+      .eq("id", existing.id)
+      .eq("organization_id", orgId);
 
     if (updateErr) return json({ error: updateErr.message }, 400);
     return json({ binding_id: existing.id, action: "updated", skill_id, capability_key, strength });
