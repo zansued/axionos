@@ -585,7 +585,7 @@ function LandingPage() {
           <div className="flex items-center gap-2">
             <img src={axionLogo} alt="AxionOS" className="h-5 w-5" />
             <span>
-              © {new Date().getFullYear()} AxionOS.{" "}
+              © {new Date().getFullYear()} AxionOS · TechStore Brasil.{" "}
               {isPt ? "Todos os direitos reservados." : "All rights reserved."}
             </span>
           </div>
@@ -593,12 +593,12 @@ function LandingPage() {
             <Link to="/pricing" className="hover:text-foreground transition-colors">
               {isPt ? "Preços" : "Pricing"}
             </Link>
-            <Link to="/terms" className="hover:text-foreground transition-colors">
+            <a href="/terms-of-service.html" className="hover:text-foreground transition-colors">
               {isPt ? "Termos de Uso" : "Terms of Service"}
-            </Link>
-            <Link to="/privacy" className="hover:text-foreground transition-colors">
-              {isPt ? "Privacidade (LGPD)" : "Privacy Policy"}
-            </Link>
+            </a>
+            <a href="/privacy-policy.html" className="hover:text-foreground transition-colors">
+              {isPt ? "Política de Privacidade" : "Privacy Policy"}
+            </a>
             <Link to="/auth" className="hover:text-foreground transition-colors">
               {t("landing.signIn")}
             </Link>

@@ -27,7 +27,7 @@ export default function TermsOfService() {
           <CardHeader>
             <CardTitle className="flex items-center gap-2 font-display text-2xl">
               <FileText className="h-6 w-6 text-primary" />
-              {isPt ? "Termos de Uso — AxionOS" : "Terms of Service — AxionOS"}
+              {isPt ? "Termos de Uso — AxionOS (TechStore Brasil)" : "Terms of Service — AxionOS (TechStore Brasil)"}
             </CardTitle>
           </CardHeader>
           <CardContent className="space-y-5 text-sm leading-relaxed text-muted-foreground">
@@ -36,10 +36,16 @@ export default function TermsOfService() {
                 <section className="space-y-2">
                   <h2 className="text-base font-semibold text-foreground">1. Objeto e Licença de Uso</h2>
                   <p>
-                    O AxionOS é um software proprietário fornecido como serviço (SaaS) para planejamento,
-                    geração, validação e publicação assistida de software. Concedemos à sua organização uma
-                    licença limitada, não exclusiva e revogável para acessar a plataforma conforme o plano
+                    O AxionOS é um software proprietário fornecido como serviço (SaaS) pela{" "}
+                    <strong>TechStore Brasil</strong> para planejamento, geração, validação e
+                    publicação assistida de software. Concedemos à sua organização uma licença
+                    limitada, não exclusiva e revogável para acessar a plataforma conforme o plano
                     contratado. O uso whitelabel ou revenda requer contrato comercial específico.
+                    Dúvidas podem ser enviadas para{" "}
+                    <a href="mailto:contato@techstorebrasil.com" className="text-primary hover:underline">
+                      contato@techstorebrasil.com
+                    </a>
+                    .
                   </p>
                 </section>
                 <section className="space-y-2">
@@ -75,9 +81,15 @@ export default function TermsOfService() {
                 <section className="space-y-2">
                   <h2 className="text-base font-semibold text-foreground">1. Service & License</h2>
                   <p>
-                    AxionOS is proprietary software provided as a service (SaaS). We grant your organization a
-                    limited, non-exclusive, revocable right to use the platform under your active plan.
+                    AxionOS is proprietary software provided as a service (SaaS) by{" "}
+                    <strong>TechStore Brasil</strong>. We grant your organization a limited,
+                    non-exclusive, revocable right to use the platform under your active plan.
                     Whitelabeling or resale requires a separate written commercial agreement.
+                    Contact{" "}
+                    <a href="mailto:contato@techstorebrasil.com" className="text-primary hover:underline">
+                      contato@techstorebrasil.com
+                    </a>{" "}
+                    for inquiries.
                   </p>
                 </section>
                 <section className="space-y-2">
