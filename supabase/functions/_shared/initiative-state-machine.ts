@@ -112,18 +112,18 @@ const TRANSITIONS: Record<string, string[]> = {
   planned: ["in_progress"],
 
   // ── Execution & Validation ──
-  in_progress: ["validating"],
-  validating: ["ready_to_publish", "repairing_build", "in_progress"],
+  in_progress: ["validating", "deploying"],
+  validating: ["ready_to_publish", "repairing_build", "in_progress", "deploying"],
   repairing_build: ["build_repaired", "repair_failed"],
-  build_repaired: ["validating"],
-  repair_failed: ["validating", "in_progress"],
-  ready_to_publish: ["published"],
+  build_repaired: ["validating", "deploying"],
+  repair_failed: ["validating", "in_progress", "deploying"],
+  ready_to_publish: ["deploying", "published"],
 
   // ── Publish & Deploy ──
   published: ["deploying", "observability_ready"],
   deploying: ["deployed", "deploy_failed"],
-  deploy_failed: ["deploying", "published"],
-  deployed: ["observability_ready", "deploying"],
+  deploy_failed: ["deploying", "repairing_build", "published"],
+  deployed: ["observability_ready", "deploying", "published"],
 
   // ── Runtime & Post-Deploy ──
   observability_ready: ["analytics_ready", "observing_product"],
@@ -159,8 +159,8 @@ const TRANSITIONS: Record<string, string[]> = {
 /** Global overrides: any status can go to these */
 const UNIVERSAL_TARGETS = new Set(["rejected", "archived"]);
 
-/** Statuses that require repo_url to be set before entering */
-const REQUIRES_REPO_URL = new Set(["published", "deploying", "deployed"]);
+/** Statuses that require repo_url to be set before entering (GitHub publish only; direct managed deploy does not require GitHub) */
+const REQUIRES_REPO_URL = new Set(["published"]);
 
 export interface TransitionResult {
   allowed: boolean;
@@ -206,7 +206,7 @@ export function validateTransition(
     };
   }
 
-  // Guard: published/deploying/deployed require repo_url
+  // Guard: published (GitHub export) requires repo_url
   if (REQUIRES_REPO_URL.has(to) && !context?.repoUrl) {
     return {
       allowed: false,

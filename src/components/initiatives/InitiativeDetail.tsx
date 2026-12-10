@@ -1,4 +1,6 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
+import { Link } from "react-router-dom";
+import { useQueryClient } from "@tanstack/react-query";
 import { AnimatedTooltip, type TooltipItem } from "@/components/ui/animated-tooltip";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { supabase } from "@/integrations/supabase/client";
@@ -28,7 +30,7 @@ import { CIFixSwarmStatus } from "./CIFixSwarmStatus";
 import { ArchitecturalDriftStatus } from "./ArchitecturalDriftStatus";
 import { RuntimeValidationStatus } from "./RuntimeValidationStatus";
 import { ProjectBrainPanel } from "@/components/brain/ProjectBrainPanel";
-import { DeployErrorParser } from "./DeployErrorParser";
+import { DeployLiveCard } from "./DeployLiveCard";
 import { InitiativeObservabilityCard } from "./InitiativeObservabilityCard";
 import { InitiativeOutcomeCard } from "./InitiativeOutcomeCard";
 import { RepairEvidenceCard } from "./RepairEvidenceCard";
@@ -81,6 +83,7 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
       : null;
   const dp = initiative.discovery_payload || {};
   const { toast: publishToast } = useToast();
+  const queryClient = useQueryClient();
   const [rollbackConfirm, setRollbackConfirm] = useState<{ key: string; label: string } | null>(null);
 
   const [rejectOpen, setRejectOpen] = useState(false);
@@ -94,12 +97,122 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
   const [ghBranch, setGhBranch] = useState(gitConnections[0]?.default_branch || "main");
   const [selectedConnectionId, setSelectedConnectionId] = useState(gitConnections[0]?.id || "manual");
   const [saveToken, setSaveToken] = useState(true);
+  const [ghTargets, setGhTargets] = useState<Array<{ login: string; type: "user" | "org" }>>([]);
+  const [loadingGhTargets, setLoadingGhTargets] = useState(false);
 
   const selectedConn =
     selectedConnectionId && selectedConnectionId !== "manual"
       ? gitConnections.find((c) => c.id === selectedConnectionId)
       : undefined;
   const hasServerToken = Boolean(selectedConn?.has_token);
+
+  // Optional enhancement: load available GitHub user/org targets for OAuth/saved connections
+  useEffect(() => {
+    if (
+      !publishOpen ||
+      !hasServerToken ||
+      !selectedConnectionId ||
+      selectedConnectionId === "manual" ||
+      !initiative.organization_id
+    ) {
+      setGhTargets([]);
+      return;
+    }
+
+    let cancelled = false;
+    setLoadingGhTargets(true);
+
+    const loadTargets = async () => {
+      try {
+        const { data, error } = await supabase.functions.invoke<{
+          user_login?: string;
+          targets?: Array<{ login: string; type: "user" | "org" }>;
+        }>("github-oauth-connect", {
+          body: {
+            action: "list_targets",
+            organization_id: initiative.organization_id,
+            connection_id: selectedConnectionId,
+          },
+        });
+        if (cancelled) return;
+        if (!error && Array.isArray(data?.targets)) {
+          setGhTargets(data.targets);
+          if (data.user_login) {
+            const defaultLogin = data.user_login;
+            setGhOwner((prev) => prev || defaultLogin);
+          }
+        }
+      } catch {
+        // Non-blocking optional enhancement
+      } finally {
+        if (!cancelled) setLoadingGhTargets(false);
+      }
+    };
+
+    void loadTargets();
+    return () => {
+      cancelled = true;
+    };
+  }, [publishOpen, hasServerToken, selectedConnectionId, initiative.organization_id]);
+
+  const handleDeployStatusSettled = useCallback(() => {
+    void queryClient.invalidateQueries({ queryKey: ["initiatives"] });
+    void queryClient.invalidateQueries({ queryKey: ["initiative-jobs"] });
+  }, [queryClient]);
+
+  const handleTriggerAutoRepair = useCallback(
+    async (buildLog?: string) => {
+      try {
+        const { data, error } = await supabase.functions.invoke<{
+          success?: boolean;
+          redeploy_triggered?: boolean;
+          patches_applied?: number;
+          message?: string;
+          error?: string;
+        }>("autonomous-build-repair", {
+          body: {
+            initiativeId: initiative.id,
+            organizationId: initiative.organization_id,
+            mode: "direct",
+            ...(buildLog ? { build_log: buildLog } : {}),
+            redeploy_after_repair: true,
+          },
+        });
+
+        if (error) {
+          let message = error.message || "Falha ao executar auto-repair.";
+          const context = (error as { context?: { json?: () => Promise<{ error?: string }> } }).context;
+          if (context && typeof context.json === "function") {
+            const errJson = await context.json().catch(() => null);
+            if (errJson?.error) message = errJson.error;
+          }
+          throw new Error(message);
+        }
+
+        if (data?.error) {
+          throw new Error(data.error);
+        }
+
+        publishToast({
+          title: "✨ Auto-repair IA acionado!",
+          description:
+            data?.message ||
+            "Correções aplicadas diretamente no projeto e novo deploy iniciado na nuvem.",
+        });
+        void queryClient.invalidateQueries({ queryKey: ["initiatives"] });
+        void queryClient.invalidateQueries({ queryKey: ["initiative-jobs"] });
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : "Erro ao acionar correção automática.";
+        publishToast({
+          variant: "destructive",
+          title: "Erro no Auto-repair IA",
+          description: message,
+        });
+        throw err;
+      }
+    },
+    [initiative.id, initiative.organization_id, publishToast, queryClient]
+  );
 
   const handleSelectConnection = (connId: string) => {
     setSelectedConnectionId(connId);
@@ -158,8 +271,6 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
   const publishJob = jobs.find((j: any) => j.stage === "publish" && j.status === "success");
   const repoUrl = initiative.repo_url || publishJob?.outputs?.repo_url;
   const deployUrl = initiative.deploy_url;
-  const deployStatus = initiative.deploy_status;
-  const healthStatus = initiative.health_status;
 
   return (
     <div className="space-y-4">
@@ -194,18 +305,29 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
                 
                 if (action.type === "publish") {
                   return (
-                    <Button
-                      key={action.stage}
-                      onClick={() => setPublishOpen(true)}
-                      disabled={!!runningStage}
-                      className="gap-2 bg-foreground text-background hover:bg-foreground/90"
-                      title={action.description}
-                    >
-                      {runningStage === "publish" ? <Loader2 className="h-4 w-4 animate-spin" /> : <GitBranch className="h-4 w-4" />}
-                      {runningStage === "publish" ? "Publicando..." : action.label}
-                    </Button>
+                    <div key={action.stage} className="relative group">
+                      <Button
+                        onClick={() => setPublishOpen(true)}
+                        disabled={!!runningStage}
+                        variant="outline"
+                        size="sm"
+                        className="gap-1.5 border-border/70 text-foreground hover:bg-muted"
+                        title={action.description}
+                      >
+                        {runningStage === "publish" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <GitBranch className="h-3.5 w-3.5" />}
+                        {runningStage === "publish" ? "Exportando..." : action.label}
+                      </Button>
+                      {hasDescription && (
+                        <div className="absolute z-50 hidden group-hover:block bottom-full left-1/2 -translate-x-1/2 mb-2 w-72 p-2.5 rounded-lg border border-border bg-popover text-popover-foreground text-[11px] leading-relaxed shadow-lg pointer-events-none">
+                          {action.description}
+                          <div className="absolute top-full left-1/2 -translate-x-1/2 w-2 h-2 bg-popover border-r border-b border-border rotate-45 -mt-1" />
+                        </div>
+                      )}
+                    </div>
                   );
                 }
+
+                const isDirectDeployAction = action.stage === "deploy_vercel";
 
                 return (
                   <div key={action.stage} className="relative group">
@@ -213,10 +335,11 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
                       onClick={() => action.type === "approve" ? onApprove() : onRunStage(action.stage)}
                       disabled={!!runningStage}
                       variant={action.variant === "primary" ? "default" : action.variant === "outline" ? "outline" : action.type === "approve" ? "default" : "secondary"}
-                      className="gap-2"
+                      className={isDirectDeployAction && action.variant === "primary" ? "gap-2 font-semibold shadow-sm" : "gap-2"}
                       title={action.description}
                     >
                       {runningStage === action.stage ? <Loader2 className="h-4 w-4 animate-spin" /> :
+                        isDirectDeployAction ? <Rocket className="h-4 w-4" /> :
                         action.type === "approve" ? <CheckCircle2 className="h-4 w-4" /> : <Zap className="h-4 w-4" />}
                       {runningStage === action.stage ? "Processando..." : action.label}
                     </Button>
@@ -363,19 +486,32 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
         </DialogContent>
       </Dialog>
 
-      {/* Publish dialog — creates a NEW repo */}
+      {/* Publish dialog — optional GitHub export */}
       <Dialog open={publishOpen} onOpenChange={setPublishOpen}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <GitBranch className="h-5 w-5 text-primary" />
-              Publicar no GitHub
+              Exportar para GitHub (Opcional)
             </DialogTitle>
             <DialogDescription>
-              Um <strong>novo repositório</strong> será criado automaticamente para esta iniciativa. O AxionOS commitará os artefatos e abrirá um Pull Request.
+              Um <strong>novo repositório</strong> será criado automaticamente para esta iniciativa. O AxionOS commitará os artefatos e abrirá um Pull Request. Você não precisa de GitHub para publicar seu app em 1 clique.
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3">
+            <div className="rounded-md border border-primary/25 bg-primary/5 px-3 py-2 text-xs text-muted-foreground flex items-center justify-between gap-2">
+              <span>
+                Prefere não colar Personal Access Tokens? Conecte sua conta GitHub em 1 clique via OAuth.
+              </span>
+              <Link
+                to="/builder/connections"
+                onClick={() => setPublishOpen(false)}
+                className="text-primary font-medium hover:underline whitespace-nowrap shrink-0 inline-flex items-center gap-1"
+              >
+                Conexões
+                <ArrowRight className="h-3 w-3" />
+              </Link>
+            </div>
             <div>
               <Label htmlFor="gh-token" className="text-xs">GitHub Token (PAT com escopo <code className="text-[10px] bg-muted px-1 rounded">repo</code>)</Label>
               <Input
@@ -407,6 +543,27 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
             <div>
               <Label htmlFor="gh-owner" className="text-xs">Owner / Organização GitHub</Label>
               <Input id="gh-owner" placeholder="meu-usuario-ou-org" value={ghOwner} onChange={(e) => setGhOwner(e.target.value)} />
+              {loadingGhTargets && (
+                <p className="text-[10px] text-muted-foreground mt-1 flex items-center gap-1">
+                  <Loader2 className="h-2.5 w-2.5 animate-spin" /> Carregando contas e organizações GitHub...
+                </p>
+              )}
+              {ghTargets.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 mt-1.5">
+                  {ghTargets.map((target) => (
+                    <Button
+                      key={`${target.type}-${target.login}`}
+                      type="button"
+                      size="sm"
+                      variant={ghOwner === target.login ? "default" : "outline"}
+                      className="h-6 px-2 text-[10px]"
+                      onClick={() => setGhOwner(target.login)}
+                    >
+                      {target.login} ({target.type})
+                    </Button>
+                  ))}
+                </div>
+              )}
               <p className="text-[10px] text-muted-foreground mt-0.5">O repositório será criado sob este usuário/org.</p>
             </div>
             <div>
@@ -427,8 +584,8 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
               disabled={(!ghToken.trim() && !hasServerToken) || !ghOwner}
               className="gap-1.5"
             >
-              <Rocket className="h-4 w-4" />
-              Criar Repo & Publicar
+              <GitBranch className="h-4 w-4" />
+              Exportar para GitHub
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -454,7 +611,7 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
                 {runningStage === "runtime_validation" && "🚀 Runtime Validation — Executando tsc + vite build..."}
                 {runningStage === "preventive_validation" && "🛡️ Validação Preventiva da Arquitetura..."}
                 {runningStage === "publish" && "Criando branch, commitando artefatos e abrindo PR..."}
-                {runningStage === "deploy_vercel" && "Iniciando deploy no Vercel..."}
+                {runningStage === "deploy_vercel" && "🚀 Publicando app na nuvem gerenciada..."}
                 {!["discovery","squad_formation","planning","execution","validation","deep_validation","drift_detection","runtime_validation","preventive_validation","publish","deploy_vercel"].includes(runningStage || "") && `Executando ${runningStage}...`}
               </p>
               <p className="text-xs text-muted-foreground">
@@ -465,7 +622,7 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
                  runningStage === "drift_detection" ? "Verificando conformidade arquitetural. ~30 seg." :
                  runningStage === "runtime_validation" ? "Build completo para validar em runtime. ~1 min." :
                  runningStage === "publish" ? "Commitando arquivos no GitHub..." :
-                 runningStage === "deploy_vercel" ? "Conectando ao Vercel e iniciando deploy..." :
+                 runningStage === "deploy_vercel" ? "Enviando arquivos para build na nuvem (sem GitHub). Acompanhe os logs ao vivo abaixo." :
                  "Isso pode levar ~30 segundos."}
               </p>
               {liveTraceLabel && (
@@ -546,86 +703,15 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
         </Card>
       )}
 
-      {/* Deploy Status Card */}
-      {(deployStatus || stageStatus === "deploying" || stageStatus === "deployed" || stageStatus === "deploy_failed") && (
-        <Card className={`border-border/50 ${
-          stageStatus === "deployed" ? "border-success/30 bg-success/5" :
-          stageStatus === "deploy_failed" ? "border-destructive/30 bg-destructive/5" :
-          stageStatus === "deploying" ? "border-warning/30 bg-warning/5" :
-          ""
-        }`}>
-          <CardContent className="p-4 space-y-3">
-            <div className="flex items-center gap-3">
-              <Globe className={`h-5 w-5 ${
-                stageStatus === "deployed" ? "text-success" :
-                stageStatus === "deploy_failed" ? "text-destructive" :
-                stageStatus === "deploying" ? "text-warning animate-pulse" :
-                "text-muted-foreground"
-              }`} />
-              <div className="flex-1">
-                <p className="text-sm font-medium">
-                  {stageStatus === "deployed" && "Deploy concluído ✅"}
-                  {stageStatus === "deploy_failed" && "Deploy falhou ❌"}
-                  {stageStatus === "deploying" && "Deploy em andamento..."}
-                  {!["deployed", "deploy_failed", "deploying"].includes(stageStatus) && `Deploy: ${deployStatus || "pendente"}`}
-                </p>
-                {initiative.deploy_target && (
-                  <p className="text-xs text-muted-foreground">Target: {initiative.deploy_target}</p>
-                )}
-              </div>
-              <Badge variant={
-                stageStatus === "deployed" ? "default" :
-                stageStatus === "deploy_failed" ? "destructive" :
-                "secondary"
-              }>
-                {deployStatus || stageStatus}
-              </Badge>
-            </div>
-            {deployUrl && (
-              <div className="flex items-center gap-2">
-                <a href={deployUrl} target="_blank" rel="noopener noreferrer" className="text-sm text-primary hover:underline flex items-center gap-1">
-                  <Globe className="h-3.5 w-3.5" />
-                  {deployUrl}
-                  <ExternalLink className="h-3 w-3" />
-                </a>
-              </div>
-            )}
-            {/* Error details — Unified Deploy Error Parser */}
-            {(initiative.deploy_error_code || initiative.deploy_error_message) && stageStatus === "deploy_failed" && (
-              <DeployErrorParser
-                errorSuggestions={
-                  jobs.find((j: any) => j.stage === "deploy" && j.outputs?.error_suggestions)?.outputs?.error_suggestions as any[] | undefined
-                }
-                errorCode={initiative.deploy_error_code}
-                errorMessage={initiative.deploy_error_message}
-              />
-            )}
-            {/* Health + timestamps */}
-            <div className="flex items-center gap-3 flex-wrap">
-              {healthStatus && (
-                <Badge variant={healthStatus === "healthy" ? "default" : healthStatus === "unhealthy" ? "destructive" : "secondary"} className="text-[10px]">
-                  Health: {healthStatus}
-                </Badge>
-              )}
-              {initiative.deployed_at && (
-                <span className="text-[10px] text-muted-foreground">
-                  Deployed: {new Date(initiative.deployed_at).toLocaleString()}
-                </span>
-              )}
-              {initiative.last_deploy_check_at && (
-                <span className="text-[10px] text-muted-foreground">
-                  Last check: {new Date(initiative.last_deploy_check_at).toLocaleString()}
-                </span>
-              )}
-              {initiative.commit_hash && (
-                <span className="text-[10px] text-muted-foreground font-mono">
-                  {initiative.commit_hash.slice(0, 7)}
-                </span>
-              )}
-            </div>
-          </CardContent>
-        </Card>
-      )}
+      {/* Live Managed Deploy Card */}
+      <DeployLiveCard
+        initiative={initiative}
+        jobs={jobs}
+        runningStage={runningStage}
+        onTriggerDirectDeploy={() => onRunStage("deploy_vercel")}
+        onTriggerAutoRepair={handleTriggerAutoRepair}
+        onStatusSettled={handleDeployStatusSettled}
+      />
 
       {/* Runtime Intelligence Card */}
       {getMacroStageIndex(stageStatus) >= 27 && stageStatus !== "completed" && (

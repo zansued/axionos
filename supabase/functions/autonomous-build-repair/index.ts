@@ -2,13 +2,27 @@
 // Detects build failures, classifies errors, generates fixes, and retries
 // until the project compiles successfully.
 
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
 import { bootstrapPipeline } from "../_shared/pipeline-bootstrap.ts";
 import { jsonResponse, errorResponse } from "../_shared/cors.ts";
-import { pipelineLog, updateInitiative, createJob, completeJob, failJob } from "../_shared/pipeline-helpers.ts";
+import { SYSTEM_USER_ID } from "../_shared/auth.ts";
+import {
+  pipelineLog,
+  updateInitiative,
+  transitionStage,
+  createJob,
+  completeJob,
+  failJob,
+  type PipelineContext,
+} from "../_shared/pipeline-helpers.ts";
 import { upsertNode, recordError, generateBrainContext, upsertPreventionRule } from "../_shared/brain-helpers.ts";
 import { callAI } from "../_shared/ai-client.ts";
 import { base64ToUtf8, safeParseAIJson } from "../_shared/text-encoding.ts";
+import {
+  autoFixMissingDependencies,
+  detectMissingDependencies,
+  sanitizePackageJson,
+} from "../_shared/code-sanitizers.ts";
 import { recordRepairEvidence } from "../_shared/repair/repair-evidence-recorder.ts";
 import { normalizeErrorSignature } from "../_shared/repair/error-signature-normalizer.ts";
 import { evaluateSecurityRules, PIPELINE_SECURITY_RULES, buildMatcherLogEntry, type MatchInput } from "../_shared/contracts/security-matcher.schema.ts";
@@ -49,6 +63,21 @@ interface RepairAttempt {
 // ERROR CLASSIFICATION
 // ═══════════════════════════════════════════════
 
+function normalizeRepairFilePath(rawPath: string | null | undefined): string {
+  if (!rawPath || typeof rawPath !== "string") return "";
+  const cleaned = rawPath
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^\/?vercel\/path\d+\//i, "")
+    .replace(/^\/?tmp\/[^/]+\//i, "")
+    .replace(/^\/+/, "")
+    .replace(/^\.\//, "")
+    .replace(/\/+/g, "/")
+    .trim();
+  if (!cleaned || cleaned.includes("..")) return "";
+  return cleaned;
+}
+
 function classifyBuildErrors(log: string): BuildError[] {
   const errors: BuildError[] = [];
   const seen = new Set<string>();
@@ -62,7 +91,7 @@ function classifyBuildErrors(log: string): BuildError[] {
       regex: /Could not resolve\s+['"]([^'"]+)['"](?:\s+from\s+['"]([^'"]+)['"])?/gi,
       extract: (m) => ({
         errorType: m[1].includes("main.tsx") ? "vite_missing_entrypoint" : "missing_module",
-        file: m[2] || "unknown",
+        file: normalizeRepairFilePath(m[2]) || "unknown",
         line: null,
         message: `Could not resolve "${m[1]}"`,
         missingImport: m[1],
@@ -78,27 +107,45 @@ function classifyBuildErrors(log: string): BuildError[] {
         line: null,
         message: `Cannot find module '${m[1]}'`,
         missingModule: m[1],
-        category: m[1].startsWith(".") ? "import" : "dependency",
+        category: m[1].startsWith(".") || m[1].startsWith("@/") ? "import" : "dependency",
       }),
     },
-    // TS2307 — Cannot find module (TypeScript)
+    // TS2307 — Cannot find module (TypeScript paren format)
     {
       regex: /(.+?)\((\d+),\d+\):\s*error\s+TS2307:\s*Cannot find module\s+'([^']+)'/gm,
       extract: (m) => ({
         errorType: "typescript_module_error",
-        file: m[1].trim(),
+        file: normalizeRepairFilePath(m[1]) || m[1].trim(),
         line: parseInt(m[2]),
         message: `TS2307: Cannot find module '${m[3]}'`,
         missingModule: m[3],
-        category: "typescript",
+        category: m[3].startsWith(".") || m[3].startsWith("@/") ? "typescript" : "dependency",
       }),
+    },
+    // TypeScript colon format (e.g. Vercel tsc output: src/App.tsx:12:5 - error TS2307: ...)
+    {
+      regex: /^([^\s:]+\.(?:tsx?|jsx?|mts|cts)):(\d+):(\d+)\s*-\s*error\s+TS(\d+):\s*(.+)$/gm,
+      extract: (m) => {
+        const missingMatch = m[5].match(/Cannot find module\s+['"]([^'"]+)['"]/);
+        return {
+          errorType: `typescript_error_TS${m[4]}`,
+          file: normalizeRepairFilePath(m[1]) || m[1].trim(),
+          line: parseInt(m[2]),
+          message: `TS${m[4]}: ${m[5].trim()}`,
+          ...(missingMatch ? { missingModule: missingMatch[1] } : {}),
+          category:
+            missingMatch && !missingMatch[1].startsWith(".") && !missingMatch[1].startsWith("@/")
+              ? "dependency"
+              : "typescript",
+        };
+      },
     },
     // Generic TypeScript errors
     {
       regex: /(.+?)\((\d+),(\d+)\):\s*error\s+TS(\d+):\s*(.+)$/gm,
       extract: (m) => ({
         errorType: `typescript_error_TS${m[4]}`,
-        file: m[1].trim(),
+        file: normalizeRepairFilePath(m[1]) || m[1].trim(),
         line: parseInt(m[2]),
         message: `TS${m[4]}: ${m[5].trim()}`,
         category: "typescript",
@@ -132,22 +179,38 @@ function classifyBuildErrors(log: string): BuildError[] {
       regex: /SyntaxError:\s*(.+?)(?:\s+\(([^)]+):(\d+))?/gi,
       extract: (m) => ({
         errorType: "syntax_error",
-        file: m[2] || "unknown",
+        file: normalizeRepairFilePath(m[2]) || "unknown",
         line: m[3] ? parseInt(m[3]) : null,
         message: `SyntaxError: ${m[1]}`,
         category: "syntax_error",
       }),
     },
-    // Rollup failed to resolve
+    // Rollup failed to resolve (with or without [rollup] prefix, common on Vercel Vite builds)
     {
-      regex: /\[rollup\]\s*(?:Rollup failed to resolve import|Could not resolve)\s+"([^"]+)"(?:\s+from\s+"([^"]+)")?/gi,
+      regex: /(?:\[rollup\]\s*)?(?:Rollup failed to resolve import|Could not resolve)\s+["']([^"']+)["'](?:\s+from\s+["']([^"']+)["'])?/gi,
+      extract: (m) => {
+        const spec = m[1];
+        const isPackage = !spec.startsWith(".") && !spec.startsWith("@/") && !spec.startsWith("/");
+        return {
+          errorType: "missing_module",
+          file: normalizeRepairFilePath(m[2]) || (isPackage ? "package.json" : "unknown"),
+          line: null,
+          message: `Rollup failed to resolve: "${spec}"`,
+          missingImport: spec,
+          ...(isPackage ? { missingModule: spec } : {}),
+          category: isPackage ? "dependency" : "import",
+        };
+      },
+    },
+    // Vite/esbuild transform error with file path
+    {
+      regex: /file:\s*([^\s:]+?\.(?:tsx?|jsx?|css|json)):(\d+):(\d+)/gi,
       extract: (m) => ({
-        errorType: "missing_module",
-        file: m[2] || "unknown",
-        line: null,
-        message: `Rollup failed to resolve: "${m[1]}"`,
-        missingImport: m[1],
-        category: "import",
+        errorType: "vite_build_error",
+        file: normalizeRepairFilePath(m[1]) || "unknown",
+        line: parseInt(m[2]),
+        message: `Build error in ${normalizeRepairFilePath(m[1]) || m[1]}:${m[2]}:${m[3]}`,
+        category: "build",
       }),
     },
     // Config file missing (vite.config, tsconfig, etc.)
@@ -155,7 +218,7 @@ function classifyBuildErrors(log: string): BuildError[] {
       regex: /(?:failed to load config|ENOENT|no such file)\s*.*?([\w./]+\.(?:ts|json|js|mjs))/gi,
       extract: (m) => ({
         errorType: "config_missing",
-        file: m[1],
+        file: normalizeRepairFilePath(m[1]) || m[1],
         line: null,
         message: `Config file missing: ${m[1]}`,
         category: "config_missing",
@@ -373,18 +436,469 @@ async function atomicCommit(
 }
 
 // ═══════════════════════════════════════════════
+// DIRECT MODE HELPERS (NO GITHUB REQUIRED — PHASE 4C)
+// ═══════════════════════════════════════════════
+
+interface DirectFileRecord {
+  artifactId?: string;
+  artifactStatus?: string;
+  rawOutput?: Record<string, unknown> | null;
+  subtaskId?: string;
+  content: string;
+}
+
+const NODE_BUILTINS = new Set([
+  "react", "react-dom", "path", "fs", "os", "crypto", "url",
+  "stream", "buffer", "events", "util", "http", "https",
+  "node:path", "node:fs", "node:os", "node:crypto", "vite/client",
+]);
+
+function extractNpmPackageName(specifier: string | undefined): string | null {
+  if (!specifier) return null;
+  const trimmed = specifier.trim();
+  if (
+    !trimmed ||
+    trimmed.startsWith(".") ||
+    trimmed.startsWith("/") ||
+    trimmed.startsWith("@/") ||
+    trimmed.startsWith("~/") ||
+    trimmed.startsWith("virtual:") ||
+    trimmed.startsWith("node:")
+  ) {
+    return null;
+  }
+  const pkgName = trimmed.startsWith("@")
+    ? trimmed.split("/").slice(0, 2).join("/")
+    : trimmed.split("/")[0];
+  if (!pkgName || NODE_BUILTINS.has(pkgName)) return null;
+  if (!/^(@[a-z0-9._-]+\/)?[a-z0-9._-]+$/i.test(pkgName)) return null;
+  return pkgName;
+}
+
+function resolveDirectFilePath(
+  rawPath: string,
+  fileMap: Map<string, DirectFileRecord>,
+): string | null {
+  const norm = normalizeRepairFilePath(rawPath);
+  if (!norm) return null;
+  if (fileMap.has(norm)) return norm;
+
+  // Match suffix if compiler printed a prefixed directory path
+  for (const key of fileMap.keys()) {
+    if (norm.endsWith(`/${key}`) || key.endsWith(`/${norm}`)) {
+      return key;
+    }
+  }
+  return null;
+}
+
+async function loadDirectInitiativeFiles(
+  serviceClient: SupabaseClient,
+  ctx: PipelineContext,
+): Promise<{ fileMap: Map<string, DirectFileRecord>; hasApprovedArtifacts: boolean }> {
+  // 1. Load stories → phases → subtasks (guard empty arrays before .in())
+  const { data: stories } = await serviceClient
+    .from("stories")
+    .select("id")
+    .eq("initiative_id", ctx.initiativeId);
+  const storyIds = (stories || []).map((s: { id: string }) => s.id);
+
+  const phases =
+    storyIds.length > 0
+      ? (await serviceClient.from("story_phases").select("id").in("story_id", storyIds)).data || []
+      : [];
+  const phaseIds = phases.map((p: { id: string }) => p.id);
+
+  const subtasks =
+    phaseIds.length > 0
+      ? (
+          await serviceClient
+            .from("story_subtasks")
+            .select("id, file_path, output")
+            .in("phase_id", phaseIds)
+        ).data || []
+      : [];
+
+  const subtaskById = new Map<string, { file_path: string | null; output: string | null }>();
+  const subtaskIdByPath = new Map<string, string>();
+  for (const st of subtasks) {
+    const normPath = normalizeRepairFilePath(st.file_path);
+    subtaskById.set(st.id, {
+      file_path: normPath || null,
+      output: typeof st.output === "string" ? st.output : null,
+    });
+    if (normPath && !subtaskIdByPath.has(normPath)) {
+      subtaskIdByPath.set(normPath, st.id);
+    }
+  }
+
+  // 2. Load org + initiative scoped agent_outputs
+  const { data: outputs } = await serviceClient
+    .from("agent_outputs")
+    .select("id, raw_output, status, subtask_id")
+    .eq("organization_id", ctx.organizationId)
+    .eq("initiative_id", ctx.initiativeId);
+
+  const artifactRows = (outputs || []) as Array<{
+    id: string;
+    raw_output: unknown;
+    status: string;
+    subtask_id: string | null;
+  }>;
+
+  const hasApprovedArtifacts = artifactRows.some((a) => a.status === "approved");
+  const fileMap = new Map<string, DirectFileRecord>();
+
+  // Priority: approved artifacts first, then other non-rejected, then rejected only as last resort
+  const sortedArtifacts = [...artifactRows].sort((a, b) => {
+    const rank = (s: string) => (s === "approved" ? 0 : s !== "rejected" ? 1 : 2);
+    return rank(a.status) - rank(b.status);
+  });
+
+  for (const art of sortedArtifacts) {
+    if (art.status === "rejected") continue;
+    const raw = art.raw_output as Record<string, unknown> | string | null;
+    const si = art.subtask_id ? subtaskById.get(art.subtask_id) : undefined;
+    const rawPath =
+      (typeof raw === "object" && raw !== null
+        ? (typeof raw.file_path === "string"
+            ? raw.file_path
+            : typeof raw.path === "string"
+              ? raw.path
+              : typeof raw.filePath === "string"
+                ? raw.filePath
+                : null)
+        : null) || si?.file_path;
+
+    const normPath = normalizeRepairFilePath(rawPath);
+    if (!normPath || fileMap.has(normPath)) continue;
+
+    const content =
+      (typeof raw === "object" && raw !== null && typeof raw.content === "string"
+        ? raw.content
+        : null) ||
+      (typeof raw === "object" && raw !== null && typeof raw.text === "string" ? raw.text : null) ||
+      (typeof raw === "string" ? raw : null) ||
+      si?.output ||
+      "";
+
+    if (!content || content === "{}") continue;
+
+    fileMap.set(normPath, {
+      artifactId: art.id,
+      artifactStatus: art.status,
+      rawOutput: typeof raw === "object" && raw !== null ? raw : null,
+      subtaskId: art.subtask_id || subtaskIdByPath.get(normPath),
+      content,
+    });
+  }
+
+  // 3. Fallback: include story_subtasks that have direct code output without an agent_outputs row
+  for (const st of subtasks) {
+    const normPath = normalizeRepairFilePath(st.file_path);
+    if (!normPath || fileMap.has(normPath)) continue;
+    if (typeof st.output === "string" && st.output.trim().length > 0) {
+      fileMap.set(normPath, {
+        subtaskId: st.id,
+        content: st.output,
+      });
+    }
+  }
+
+  return { fileMap, hasApprovedArtifacts };
+}
+
+function buildDirectPackageJsonPatch(
+  errors: BuildError[],
+  fileMap: Map<string, DirectFileRecord>,
+): { patch: FilePatch | null; resolvedPackages: Set<string> } {
+  const resolvedPackages = new Set<string>();
+  const pkgRecord = fileMap.get("package.json");
+  if (!pkgRecord) return { patch: null, resolvedPackages };
+
+  const missingFromErrors = new Set<string>();
+  for (const err of errors) {
+    const fromModule = extractNpmPackageName(err.missingModule);
+    if (fromModule) missingFromErrors.add(fromModule);
+    const fromImport = extractNpmPackageName(err.missingImport);
+    if (fromImport) missingFromErrors.add(fromImport);
+  }
+
+  const allSourceFiles = Array.from(fileMap.entries()).map(([path, rec]) => ({
+    path,
+    content: rec.content,
+  }));
+  const { missing: missingFromImports } = detectMissingDependencies(allSourceFiles, pkgRecord.content);
+  for (const dep of missingFromImports) {
+    const pkg = extractNpmPackageName(dep);
+    if (pkg) missingFromErrors.add(pkg);
+  }
+
+  const missingList = Array.from(missingFromErrors);
+  if (missingList.length === 0) {
+    const sanitized = sanitizePackageJson(pkgRecord.content);
+    if (sanitized !== pkgRecord.content) {
+      return {
+        patch: {
+          path: "package.json",
+          content: sanitized,
+          reason: "fix: sanitize package.json dependencies and scripts",
+        },
+        resolvedPackages,
+      };
+    }
+    return { patch: null, resolvedPackages };
+  }
+
+  const fixed = sanitizePackageJson(autoFixMissingDependencies(pkgRecord.content, missingList));
+  if (fixed === pkgRecord.content) {
+    return { patch: null, resolvedPackages };
+  }
+
+  try {
+    const parsed = JSON.parse(fixed);
+    const allDeps = { ...(parsed.dependencies || {}), ...(parsed.devDependencies || {}) };
+    for (const dep of missingList) {
+      if (allDeps[dep]) resolvedPackages.add(dep);
+    }
+  } catch {
+    return { patch: null, resolvedPackages };
+  }
+
+  return {
+    patch: {
+      path: "package.json",
+      content: fixed,
+      reason: `fix: add missing dependencies to package.json (${Array.from(resolvedPackages).join(", ") || missingList.join(", ")})`,
+    },
+    resolvedPackages,
+  };
+}
+
+async function persistDirectPatches(
+  serviceClient: SupabaseClient,
+  ctx: PipelineContext,
+  initiative: Record<string, any>,
+  patches: FilePatch[],
+  fileMap: Map<string, DirectFileRecord>,
+  hasApprovedArtifacts: boolean,
+): Promise<{ persistedFiles: string[]; persistedOutputIds: string[] }> {
+  const persistedFiles: string[] = [];
+  const persistedOutputIds: string[] = [];
+  const now = new Date().toISOString();
+
+  for (const patch of patches) {
+    const normPath = normalizeRepairFilePath(patch.path);
+    if (!normPath || !patch.content.trim()) continue;
+
+    let finalContent = patch.content;
+    if (normPath === "package.json") {
+      try {
+        JSON.parse(finalContent);
+      } catch {
+        console.warn("[autonomous-build-repair] Skipping invalid JSON patch for package.json");
+        continue;
+      }
+      finalContent = sanitizePackageJson(finalContent);
+    }
+
+    const existing = fileMap.get(normPath);
+    if (existing?.artifactId) {
+      const mergedRawOutput: Record<string, unknown> = {
+        ...(existing.rawOutput && typeof existing.rawOutput === "object" ? existing.rawOutput : {}),
+        file_path: normPath,
+        content: finalContent,
+        ...(existing.rawOutput && typeof existing.rawOutput.text === "string"
+          ? { text: finalContent }
+          : {}),
+        last_repaired_at: now,
+        last_repair_reason: patch.reason,
+      };
+      const nextStatus = existing.artifactStatus === "approved" ? "approved" : "pending_review";
+
+      const { error: updErr } = await serviceClient
+        .from("agent_outputs")
+        .update({
+          raw_output: mergedRawOutput,
+          status: nextStatus,
+          updated_at: now,
+        })
+        .eq("id", existing.artifactId)
+        .eq("organization_id", ctx.organizationId);
+
+      if (updErr) {
+        console.error(`[autonomous-build-repair] Failed updating agent_outputs (${normPath}):`, updErr.message);
+        continue;
+      }
+
+      persistedOutputIds.push(existing.artifactId);
+      persistedFiles.push(normPath);
+
+      if (existing.subtaskId) {
+        await serviceClient
+          .from("story_subtasks")
+          .update({ output: finalContent })
+          .eq("id", existing.subtaskId);
+      }
+
+      await pipelineLog(
+        ctx,
+        "build_repair_artifact_updated",
+        `✅ Direct repair persisted ${normPath} (status: ${nextStatus})`,
+      );
+    } else {
+      const insertStatus = hasApprovedArtifacts ? "approved" : "pending_review";
+      const { data: inserted, error: insErr } = await serviceClient
+        .from("agent_outputs")
+        .insert({
+          organization_id: ctx.organizationId,
+          initiative_id: ctx.initiativeId,
+          workspace_id: initiative.workspace_id || null,
+          subtask_id: existing?.subtaskId || null,
+          type: "code",
+          status: insertStatus,
+          summary: `Auto-repaired: ${normPath} (${patch.reason})`.slice(0, 500),
+          raw_output: {
+            file_path: normPath,
+            content: finalContent,
+            last_repaired_at: now,
+            last_repair_reason: patch.reason,
+          },
+        })
+        .select("id")
+        .single();
+
+      if (insErr) {
+        console.error(`[autonomous-build-repair] Failed inserting agent_outputs (${normPath}):`, insErr.message);
+        continue;
+      }
+
+      if (inserted?.id) persistedOutputIds.push(inserted.id);
+      persistedFiles.push(normPath);
+
+      if (existing?.subtaskId) {
+        await serviceClient
+          .from("story_subtasks")
+          .update({ output: finalContent })
+          .eq("id", existing.subtaskId);
+      }
+
+      await pipelineLog(
+        ctx,
+        "build_repair_artifact_created",
+        `✅ Direct repair created artifact for ${normPath} (status: ${insertStatus})`,
+      );
+    }
+  }
+
+  if (persistedOutputIds.length > 0) {
+    const { data: codeArts } = await serviceClient
+      .from("code_artifacts")
+      .select("id, output_id")
+      .in("output_id", persistedOutputIds);
+
+    if (codeArts && codeArts.length > 0) {
+      for (const ca of codeArts) {
+        await serviceClient
+          .from("code_artifacts")
+          .update({ build_status: "repaired", test_status: "pending" })
+          .eq("id", ca.id);
+      }
+    }
+  }
+
+  return { persistedFiles, persistedOutputIds };
+}
+
+async function triggerDirectRedeploy(
+  ctx: PipelineContext,
+  deployTarget = "vercel",
+): Promise<{ triggered: boolean; deploymentId: string | null; deployUrl: string | null; error?: string }> {
+  const supabaseUrl = Deno.env.get("SUPABASE_URL")?.trim() || "";
+  const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")?.trim() || "";
+  if (!supabaseUrl || !serviceRoleKey) {
+    return {
+      triggered: false,
+      deploymentId: null,
+      deployUrl: null,
+      error: "SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY missing",
+    };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException("Redeploy request timed out after 30s", "TimeoutError"));
+  }, 30_000);
+
+  try {
+    const res = await fetch(`${supabaseUrl}/functions/v1/initiative-deploy-engine`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${serviceRoleKey}`,
+        "Content-Type": "application/json",
+        "x-system-user-id": SYSTEM_USER_ID,
+      },
+      body: JSON.stringify({
+        initiativeId: ctx.initiativeId,
+        organizationId: ctx.organizationId,
+        userId: SYSTEM_USER_ID,
+        deploy_mode: "direct",
+        deploy_target: deployTarget,
+      }),
+      signal: controller.signal,
+    });
+
+    const text = await res.text().catch(() => "");
+    if (!res.ok) {
+      return {
+        triggered: false,
+        deploymentId: null,
+        deployUrl: null,
+        error: `initiative-deploy-engine returned ${res.status}: ${text.slice(0, 300)}`,
+      };
+    }
+
+    let data: Record<string, unknown> = {};
+    try {
+      data = JSON.parse(text);
+    } catch {
+      // ignore non-json response
+    }
+
+    return {
+      triggered: true,
+      deploymentId: typeof data.deployment_id === "string" ? data.deployment_id : null,
+      deployUrl: typeof data.deploy_url === "string" ? data.deploy_url : null,
+    };
+  } catch (err: any) {
+    return {
+      triggered: false,
+      deploymentId: null,
+      deployUrl: null,
+      error: err?.message || String(err),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ═══════════════════════════════════════════════
 // MAIN HANDLER
 // ═══════════════════════════════════════════════
 
 Deno.serve(async (req) => {
   const result = await bootstrapPipeline(req, "autonomous-build-repair");
   if (result instanceof Response) return result;
-  const { initiative, ctx, serviceClient, body } = result;
+  const { initiative, ctx, serviceClient, body, apiKey: bootstrapApiKey } = result;
 
+  const repairMode: "direct" | "github" =
+    body.mode === "direct" || (!body.mode && initiative.deploy_mode === "direct" && !initiative.repo_url)
+      ? "direct"
+      : "github";
   const attempt = Math.max(1, Number(body.attempt) || 1);
   const buildLog = typeof body.build_log === "string" ? body.build_log : "";
 
-  const jobId = await createJob(ctx, "autonomous_build_repair", { attempt });
+  const jobId = await createJob(ctx, "autonomous_build_repair", { attempt, mode: repairMode });
   let jobFinalized = false;
   const startTime = Date.now();
   let errors: BuildError[] = [];
@@ -399,14 +913,29 @@ Deno.serve(async (req) => {
         jobFinalized = true;
       }
       await updateInitiative(ctx, { stage_status: "repair_failed" });
-      return jsonResponse({ success: false, message: "Max repair attempts reached", attempt }, 200, req);
+      return jsonResponse({ success: false, mode: repairMode, message: "Max repair attempts reached", attempt }, 200, req);
     }
 
-    // ── 1. Load build log from initiative if not provided ──
+    // ── 1. Load build log from request body or initiative ──
     let effectiveLog = buildLog;
     if (!effectiveLog) {
       const progress = (initiative.execution_progress || {}) as any;
       effectiveLog = progress.ci_build_log || progress.deploy_error || progress.build_log || "";
+    }
+    if (!effectiveLog && Array.isArray(initiative.deploy_build_logs) && initiative.deploy_build_logs.length > 0) {
+      effectiveLog = (initiative.deploy_build_logs as Array<unknown>)
+        .map((entry) => {
+          if (typeof entry === "string") return entry;
+          if (entry && typeof entry === "object" && typeof (entry as { text?: unknown }).text === "string") {
+            return (entry as { text: string }).text;
+          }
+          return "";
+        })
+        .filter(Boolean)
+        .join("\n");
+    }
+    if (!effectiveLog && typeof initiative.deploy_error_message === "string") {
+      effectiveLog = initiative.deploy_error_message;
     }
 
     if (!effectiveLog || !effectiveLog.trim()) {
@@ -418,13 +947,18 @@ Deno.serve(async (req) => {
       return jsonResponse({
         success: false,
         skipped: true,
+        mode: repairMode,
         reason: "no_build_log",
         message: "No build log to analyze",
       }, 400, req);
     }
 
     await updateInitiative(ctx, { stage_status: "repairing_build" });
-    await pipelineLog(ctx, "build_repair_start", `🔧 Autonomous Build Repair — Tentativa ${attempt}/${MAX_ATTEMPTS}`);
+    await pipelineLog(
+      ctx,
+      "build_repair_start",
+      `🔧 Autonomous Build Repair (${repairMode}) — Tentativa ${attempt}/${MAX_ATTEMPTS}`,
+    );
 
     // ── 2. Classify errors + security matcher scan ──
     await pipelineLog(ctx, "build_repair_classify", "📋 Classifying build errors...");
@@ -442,7 +976,7 @@ Deno.serve(async (req) => {
 
     await pipelineLog(ctx, "build_repair_errors",
       `Found ${errors.length} errors: ${[...new Set(errors.map(e => e.category))].join(", ")}`,
-      { errors: errors.slice(0, 20) });
+      { errors: errors.slice(0, 20), mode: repairMode });
 
     // Record errors in project_errors
     for (const err of errors.slice(0, 30)) {
@@ -450,27 +984,7 @@ Deno.serve(async (req) => {
         `Build repair: ${err.errorType}`, `Attempt ${attempt}`);
     }
 
-    // ── 3. Resolve GitHub connection ──
-    const { data: gitConns } = await serviceClient.from("git_connections")
-      .select("github_token, repo_owner, repo_name, default_branch")
-      .eq("organization_id", ctx.organizationId).eq("status", "active")
-      .order("updated_at", { ascending: false }).limit(1);
-    const conn = gitConns?.[0];
-
-    if (!conn?.github_token || !conn.repo_owner || !conn.repo_name) {
-      throw new Error("GitHub connection required for Build Repair");
-    }
-
-    const ghHeaders = {
-      Authorization: `Bearer ${conn.github_token}`,
-      Accept: "application/vnd.github.v3+json",
-      "Content-Type": "application/json",
-    };
-    const owner = conn.repo_owner;
-    const repo = conn.repo_name;
-    const branch = conn.default_branch || "main";
-
-    // ── 4. Adaptive Repair Routing (Sprint 9) ──
+    // ── 3. Adaptive Repair Routing (Sprint 9) ──
     await pipelineLog(ctx, "build_repair_routing", "🧭 Adaptive routing: selecting best repair strategy...");
 
     const primaryCategory = errors[0]?.category || "unknown";
@@ -552,6 +1066,440 @@ Deno.serve(async (req) => {
       console.error("Routing error (using fallback):", routingErr);
       routingDecision = { selected_strategy: "ai_contextual_patch", confidence_score: 0.3, decision_source: "fallback", strategy_rankings: [] };
     }
+
+    // ══════════════════════════════════════════════════
+    //  MODE A: DIRECT ARTIFACT REPAIR (NO GITHUB REQUIRED — PHASE 4C)
+    // ══════════════════════════════════════════════════
+    if (repairMode === "direct") {
+      const { fileMap, hasApprovedArtifacts } = await loadDirectInitiativeFiles(serviceClient, ctx);
+
+      if (fileMap.size === 0) {
+        await pipelineLog(ctx, "build_repair_no_files", "⚠️ No source artifacts found in Supabase for direct repair");
+        if (jobId) {
+          await failJob(ctx, jobId, "No source artifacts found for direct repair");
+          jobFinalized = true;
+        }
+        await updateInitiative(ctx, { stage_status: "repair_failed" });
+        return jsonResponse(
+          { success: false, mode: "direct", message: "No source files found to repair", attempt },
+          200,
+          req,
+        );
+      }
+
+      // 1. Deterministic package.json dependency fix
+      const { patch: depPatch, resolvedPackages } = buildDirectPackageJsonPatch(errors, fileMap);
+
+      // 2. Structural patches ONLY for genuinely missing files (never overwrite existing user code with a stub)
+      const structuralPatches = generateStructuralPatches(errors).filter(
+        (p) => !fileMap.has(normalizeRepairFilePath(p.path)),
+      );
+
+      // 3. AI contextual patches for remaining build/code/TS/import/syntax/dependency errors
+      const aiCandidateErrors = errors.filter((e) => {
+        if (e.category === "dependency") {
+          const pkg = extractNpmPackageName(e.missingModule || e.missingImport);
+          return !pkg || !resolvedPackages.has(pkg);
+        }
+        return ["typescript", "build", "import", "syntax_error", "unknown", "config_missing"].includes(e.category);
+      });
+
+      let aiPatches: FilePatch[] = [];
+      let totalTokens = 0;
+      let totalCost = 0;
+
+      if (aiCandidateErrors.length > 0) {
+        const affectedPaths = new Set<string>();
+        for (const err of aiCandidateErrors) {
+          if (err.file && err.file !== "unknown") {
+            const resolved = resolveDirectFilePath(err.file, fileMap);
+            if (resolved) affectedPaths.add(resolved);
+          }
+        }
+
+        // If error did not pinpoint files cleanly, include core project files for context
+        if (affectedPaths.size === 0) {
+          for (const coreFile of [
+            "package.json",
+            "vite.config.ts",
+            "tsconfig.json",
+            "src/main.tsx",
+            "src/App.tsx",
+            "index.html",
+          ]) {
+            if (fileMap.has(coreFile)) affectedPaths.add(coreFile);
+          }
+        }
+
+        const fileContents: Record<string, string> = {};
+        const skippedLargeFiles = new Set<string>();
+
+        for (const filePath of Array.from(affectedPaths).slice(0, 10)) {
+          const rec = fileMap.get(filePath);
+          if (!rec) continue;
+          if (rec.content.length > MAX_AI_REPAIR_FILE_CHARS) {
+            skippedLargeFiles.add(filePath);
+            console.warn(
+              `Skipping direct AI repair for ${filePath}: ${rec.content.length} chars exceeds ${MAX_AI_REPAIR_FILE_CHARS} limit`,
+            );
+          } else {
+            fileContents[filePath] = rec.content;
+          }
+        }
+
+        if (skippedLargeFiles.size > 0) {
+          await pipelineLog(
+            ctx,
+            "build_repair_skipped_large_files",
+            `⚠️ Skipped ${skippedLargeFiles.size} file(s) exceeding ${MAX_AI_REPAIR_FILE_CHARS} chars to avoid truncation`,
+            { files: [...skippedLargeFiles], mode: "direct" },
+          );
+        }
+
+        const repairableErrors = aiCandidateErrors.filter((e) => {
+          const resolved = resolveDirectFilePath(e.file, fileMap) || e.file;
+          return !skippedLargeFiles.has(resolved);
+        });
+
+        if (repairableErrors.length > 0 && Object.keys(fileContents).length > 0) {
+          const brainContext = await generateBrainContext(ctx);
+          const apiKey = bootstrapApiKey || Deno.env.get("LOVABLE_API_KEY") || "";
+          const availablePathsList = Array.from(fileMap.keys()).slice(0, 80).join(", ");
+
+          const fixResult = await callAI(
+            apiKey,
+            `You are the AxionOS Autonomous Build Repair Agent. Fix build errors so the Vite + React + TypeScript project compiles cleanly on Vercel.
+
+RULES:
+- Return ONLY valid JSON
+- Fix ONLY the build errors listed — do NOT refactor unrelated logic or replace files with stub/placeholder components
+- Each patch MUST contain the complete fixed file content (never truncate or use "// ...rest")
+- Ensure all relative and package imports resolve against the available project files or package.json
+
+Return format:
+{
+  "patches": [
+    { "path": "src/file.tsx", "content": "...complete fixed file...", "reason": "fix: description" }
+  ]
+}`,
+            `## Build Errors (${repairableErrors.length}):
+${repairableErrors.map((e) => `- [${e.category}] ${e.file}:${e.line || "?"} — ${e.message}`).join("\n")}
+
+## Raw Build Log Excerpt:
+\`\`\`
+${effectiveLog.slice(-4000)}
+\`\`\`
+
+## Available Project Files (${fileMap.size}):
+${availablePathsList}
+
+## File Contents:
+${Object.entries(fileContents)
+  .map(([path, code]) => `### ${path}\n\`\`\`\n${code}\n\`\`\``)
+  .join("\n\n")}
+
+## Project Context:
+${brainContext.slice(0, 2000)}`,
+            true,
+            3,
+            false,
+            "autonomous_build_repair",
+            ctx.organizationId,
+            ctx.initiativeId,
+            true,
+          );
+          totalTokens += fixResult.tokens;
+          totalCost += fixResult.costUsd;
+
+          const parsedFix = safeParseAIJson<{
+            patches?: Array<{ path?: string; content?: string; reason?: string }>;
+          }>(fixResult.content);
+
+          if (parsedFix.ok) {
+            aiPatches = (parsedFix.data?.patches || [])
+              .filter((p): p is { path: string; content: string; reason?: string } => {
+                if (typeof p?.path !== "string" || typeof p?.content !== "string") return false;
+                const norm = normalizeRepairFilePath(p.path);
+                if (!norm || p.content.trim().length === 0) return false;
+                if (skippedLargeFiles.has(norm)) return false;
+                return true;
+              })
+              .map((p) => {
+                const norm = normalizeRepairFilePath(p.path);
+                return {
+                  path: norm,
+                  content: p.content,
+                  reason: p.reason || `fix: resolve build error in ${norm}`,
+                };
+              });
+          } else {
+            console.error("Failed to parse direct AI fix response:", parsedFix.error);
+          }
+        }
+      }
+
+      // Merge patches: deterministic package.json + structural (missing only) + AI patches
+      const allPatches: FilePatch[] = [];
+      const patchedPaths = new Set<string>();
+
+      if (depPatch) {
+        allPatches.push(depPatch);
+        patchedPaths.add(depPatch.path);
+      }
+      for (const sp of structuralPatches) {
+        const norm = normalizeRepairFilePath(sp.path);
+        if (norm && !patchedPaths.has(norm)) {
+          allPatches.push({ ...sp, path: norm });
+          patchedPaths.add(norm);
+        }
+      }
+      for (const ap of aiPatches) {
+        if (!patchedPaths.has(ap.path)) {
+          allPatches.push(ap);
+          patchedPaths.add(ap.path);
+        }
+      }
+
+      if (allPatches.length === 0) {
+        await pipelineLog(ctx, "build_repair_no_patches", "⚠️ No direct patches generated — manual intervention needed");
+        if (jobId) {
+          await failJob(ctx, jobId, "No direct patches generated");
+          jobFinalized = true;
+        }
+        await updateInitiative(ctx, { stage_status: "repair_failed" });
+        return jsonResponse(
+          { success: false, mode: "direct", message: "No patches generated", errors: errors.length, attempt },
+          200,
+          req,
+        );
+      }
+
+      // 4. Persist patches directly to agent_outputs + story_subtasks
+      await pipelineLog(ctx, "build_repair_apply", `📦 Persisting ${allPatches.length} direct patches to Supabase...`);
+      const { persistedFiles } = await persistDirectPatches(
+        serviceClient,
+        ctx,
+        initiative,
+        allPatches,
+        fileMap,
+        hasApprovedArtifacts,
+      );
+
+      if (persistedFiles.length === 0) {
+        await pipelineLog(ctx, "build_repair_persist_failed", "⚠️ No patches could be persisted to Supabase");
+        if (jobId) {
+          await failJob(ctx, jobId, "Failed to persist repair patches");
+          jobFinalized = true;
+        }
+        await updateInitiative(ctx, { stage_status: "repair_failed" });
+        return jsonResponse(
+          { success: false, mode: "direct", message: "Failed to persist repair patches", attempt },
+          200,
+          req,
+        );
+      }
+
+      // 5. Record repair attempts + evidence
+      const repairAttempts: RepairAttempt[] = allPatches
+        .filter((p) => persistedFiles.includes(p.path))
+        .map((p) => ({
+          attempt,
+          error_type: errors.find((e) => e.file === p.path)?.errorType || "direct_repair",
+          file: p.path,
+          fix_applied: p.reason,
+          build_status: "pending" as const,
+        }));
+
+      const errorCategories = [...new Set(errors.map((e) => e.category))];
+      for (const cat of errorCategories) {
+        const catErrors = errors.filter((e) => e.category === cat);
+        const catPatches = allPatches.filter(
+          (p) => persistedFiles.includes(p.path) && (catErrors.some((e) => e.file === p.path) || cat === "dependency" || cat === "entrypoint"),
+        );
+        await recordRepairEvidence({
+          serviceClient,
+          initiativeId: ctx.initiativeId,
+          organizationId: ctx.organizationId,
+          stageName: "autonomous_build_repair",
+          jobId: jobId || null,
+          rawCategory: cat,
+          errorMessage: catErrors.map((e) => e.message).join("; ").slice(0, 500),
+          attemptNumber: attempt,
+          patchSummary: `[direct:${routingDecision?.decision_source || "static"}] ${catPatches.map((p) => p.reason).join("; ")}`.slice(0, 1000),
+          filesTouched: catPatches.map((p) => p.path),
+          repairResult: "attempted",
+          revalidationStatus: "not_run",
+          durationMs: Date.now() - startTime,
+        });
+      }
+
+      // 6. Store repair report & fix nodes in Project Brain + prevention rules
+      await upsertNode(ctx, {
+        name: "build_repair_report",
+        file_path: "build_repair_report.json",
+        node_type: "build_repair_report",
+        status: "generated",
+        metadata: {
+          mode: "direct",
+          attempt,
+          total_errors: errors.length,
+          patches_applied: persistedFiles.length,
+          structural_patches: structuralPatches.length,
+          dependency_patch: Boolean(depPatch),
+          ai_patches: aiPatches.length,
+          files_fixed: persistedFiles,
+          repair_attempts: repairAttempts,
+          error_categories: errorCategories,
+          generated_at: new Date().toISOString(),
+        },
+      });
+
+      for (const patch of allPatches.filter((p) => persistedFiles.includes(p.path))) {
+        await upsertNode(ctx, {
+          name: `build_fix:${patch.path}`,
+          file_path: `build_fixes/${patch.path}`,
+          node_type: "build_fix",
+          status: "generated",
+          metadata: {
+            mode: "direct",
+            original_error: errors.find((e) => e.file === patch.path)?.message || "direct_repair",
+            fix_reason: patch.reason,
+            attempt,
+          },
+        });
+      }
+
+      for (const err of errors.slice(0, 10)) {
+        await upsertPreventionRule(
+          ctx,
+          `${err.category}: ${err.errorType}`,
+          `Ensure ${err.file} exists and is correct. Error: ${err.message.slice(0, 100)}`,
+          "initiative",
+        );
+      }
+
+      // 7. Transition stage cleanly to build_repaired
+      const repairedProgress = {
+        ...(initiative.execution_progress || {}),
+        build_repair: {
+          mode: "direct",
+          attempt,
+          errors_found: errors.length,
+          patches_applied: persistedFiles.length,
+          files_fixed: persistedFiles,
+          artifacts_updated: persistedFiles.length,
+          status: "patch_applied",
+          repaired_at: new Date().toISOString(),
+        },
+      };
+
+      const repairedTransition = await transitionStage(ctx, "build_repaired", {
+        execution_progress: repairedProgress,
+      });
+      if (!repairedTransition.success) {
+        await updateInitiative(ctx, {
+          stage_status: "build_repaired",
+          execution_progress: repairedProgress,
+        });
+      }
+
+      const durationMs = Date.now() - startTime;
+      if (jobId) {
+        await completeJob(
+          ctx,
+          jobId,
+          {
+            mode: "direct",
+            attempt,
+            errors_found: errors.length,
+            patches_applied: persistedFiles.length,
+            files: persistedFiles,
+          },
+          { model: "routed", costUsd: totalCost, durationMs },
+        );
+        jobFinalized = true;
+      }
+
+      // 8. Optionally trigger managed direct redeploy
+      let redeployTriggered = false;
+      let redeployDeploymentId: string | null = null;
+      let redeployUrl: string | null = null;
+
+      if (body.redeploy_after_repair === true && persistedFiles.length > 0) {
+        const redeployResult = await triggerDirectRedeploy(
+          ctx,
+          typeof initiative.deploy_target === "string" && initiative.deploy_target
+            ? initiative.deploy_target
+            : "vercel",
+        );
+        redeployTriggered = redeployResult.triggered;
+        redeployDeploymentId = redeployResult.deploymentId;
+        redeployUrl = redeployResult.deployUrl;
+
+        await pipelineLog(
+          ctx,
+          redeployTriggered ? "build_repair_redeploy_triggered" : "build_repair_redeploy_failed",
+          redeployTriggered
+            ? `🚀 Direct redeploy disparado após auto-repair (${redeployDeploymentId || "pending"})`
+            : `⚠️ Redeploy após auto-repair falhou: ${redeployResult.error || "unknown"}`,
+          {
+            redeploy_triggered: redeployTriggered,
+            deployment_id: redeployDeploymentId,
+            deploy_url: redeployUrl,
+          },
+        );
+      }
+
+      await pipelineLog(
+        ctx,
+        "build_repair_complete",
+        `🔧 Direct Build Repair attempt ${attempt}: ${persistedFiles.length} file(s) patched.${redeployTriggered ? " Redeploy triggered." : ""}`,
+      );
+
+      return jsonResponse(
+        {
+          success: true,
+          mode: "direct",
+          attempt,
+          max_attempts: MAX_ATTEMPTS,
+          errors_found: errors.length,
+          patches_applied: persistedFiles.length,
+          structural_patches: structuralPatches.length,
+          dependency_patch: Boolean(depPatch),
+          ai_patches: aiPatches.length,
+          files: persistedFiles,
+          repair_attempts: repairAttempts,
+          redeploy_triggered: redeployTriggered,
+          redeploy_deployment_id: redeployDeploymentId,
+          redeploy_url: redeployUrl,
+          tokens: totalTokens,
+        },
+        200,
+        req,
+      );
+    }
+
+    // ══════════════════════════════════════════════════
+    //  MODE B: GITHUB CI REPAIR PATH (EXISTING FLOW)
+    // ══════════════════════════════════════════════════
+    const { data: gitConns } = await serviceClient.from("git_connections")
+      .select("github_token, repo_owner, repo_name, default_branch")
+      .eq("organization_id", ctx.organizationId).eq("status", "active")
+      .order("updated_at", { ascending: false }).limit(1);
+    const conn = gitConns?.[0];
+
+    if (!conn?.github_token || !conn.repo_owner || !conn.repo_name) {
+      throw new Error("GitHub connection required for Build Repair");
+    }
+
+    const ghHeaders = {
+      Authorization: `Bearer ${conn.github_token}`,
+      Accept: "application/vnd.github.v3+json",
+      "Content-Type": "application/json",
+    };
+    const owner = conn.repo_owner;
+    const repo = conn.repo_name;
+    const branch = conn.default_branch || "main";
 
     // ── 5. Generate structural patches ──
     await pipelineLog(ctx, "build_repair_patches", "🩹 Generating structural patches...");
@@ -954,7 +1902,9 @@ ${brainContext.slice(0, 2000)}`,
       console.warn("[Self-Healing] Canon retrieval fallback failed:", selfHealErr);
     }
 
-    await updateInitiative(ctx, { stage_status: "validating" }); // rollback
+    await updateInitiative(ctx, {
+      stage_status: repairMode === "direct" ? "deploy_failed" : "validating",
+    }); // rollback
     return errorResponse(e instanceof Error ? e.message : "Unknown error", 500, req);
   }
 });

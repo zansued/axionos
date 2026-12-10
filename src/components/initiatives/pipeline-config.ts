@@ -420,8 +420,9 @@ export function getAvailableActions(stageStatus: string): StageAction[] {
       return [{ stage: "build_repair", label: "Re-executar Build Repair", type: "run" }];
     case "build_repaired":
       return [
-        { stage: "validation", label: "🔍 Re-validar Completo", description: "Roda Fix Loop → Deep Static → Drift → Runtime novamente após o repair.", type: "run", variant: "primary" },
-        { stage: "approve", label: "✅ Aprovar → Publicar", type: "approve" },
+        { stage: "deploy_vercel", label: "🚀 Publicar App (1 clique)", description: "Build gerenciado na nuvem sem precisar de GitHub, com URL HTTPS pública imediata.", type: "run", variant: "primary" },
+        { stage: "publish", label: "Exportar para GitHub", description: "Opcional: cria repositório, gera release/changelog e faz push no GitHub.", type: "publish", variant: "outline" },
+        { stage: "validation", label: "🔍 Re-validar Completo", description: "Roda Fix Loop → Deep Static → Drift → Runtime novamente após o repair.", type: "run", variant: "secondary" },
         { stage: "reject", label: "Solicitar Ajustes", type: "reject" },
       ];
     case "repair_failed":
@@ -431,33 +432,36 @@ export function getAvailableActions(stageStatus: string): StageAction[] {
       ];
     case "ready_to_publish":
       return [
-        { stage: "publish", label: "🚀 Publicar no GitHub", description: "Gera release, changelog e push para o repositório.", type: "publish", variant: "primary" },
-        { stage: "validation", label: "🔍 Re-executar Validação Completa", description: "Roda novamente: Fix Loop → Deep Static → Drift → Runtime.", type: "run" },
+        { stage: "deploy_vercel", label: "🚀 Publicar App (1 clique)", description: "Build gerenciado na nuvem sem precisar de GitHub, com URL HTTPS pública imediata.", type: "run", variant: "primary" },
+        { stage: "publish", label: "Exportar para GitHub", description: "Opcional: cria repositório, gera release/changelog e faz push no GitHub.", type: "publish", variant: "outline" },
+        { stage: "validation", label: "🔍 Re-executar Validação Completa", description: "Roda novamente: Fix Loop → Deep Static → Drift → Runtime.", type: "run", variant: "secondary" },
         { stage: "reject", label: "Solicitar Ajustes", type: "reject" },
       ];
     case "published":
       return [
-        { stage: "deploy_vercel", label: "🚀 Deploy", description: "Inicia o deploy automático.", type: "run", variant: "primary" },
-        { stage: "publish", label: "Re-publicar no GitHub", type: "publish" },
+        { stage: "deploy_vercel", label: "🚀 Publicar App (1 clique)", description: "Build gerenciado na nuvem sem depender de GitHub, com URL HTTPS pública.", type: "run", variant: "primary" },
+        { stage: "publish", label: "Exportar GitHub", description: "Opcional: sincronizar código e release no repositório GitHub.", type: "publish", variant: "outline" },
       ];
     case "deploying":
       return [
-        { stage: "deploy_vercel", label: "Deploy em andamento...", type: "run" },
+        { stage: "deploy_vercel", label: "Deploy em andamento...", description: "Build na nuvem em execução. Acompanhe o progresso e os logs ao vivo abaixo.", type: "run", variant: "secondary" },
       ];
     case "deployed":
       return [
         { stage: "approve", label: "✅ Entrar em Runtime", description: "O software está implantado. Entrar em modo Runtime — inteligência autônoma continua em background.", type: "approve", variant: "primary" },
-        { stage: "deploy_vercel", label: "🔄 Re-deploy", type: "run" },
+        { stage: "deploy_vercel", label: "🔄 Redeploy (1 clique)", description: "Recompila e publica uma nova versão na nuvem gerenciada sem precisar de GitHub.", type: "run", variant: "secondary" },
+        { stage: "publish", label: "Exportar GitHub", description: "Opcional: exportar código para um repositório GitHub.", type: "publish", variant: "outline" },
       ];
     case "runtime_active":
       return [
-        { stage: "approve", label: "✅ Marcar como Concluído", type: "approve" },
-        { stage: "deploy_vercel", label: "🔄 Re-deploy", type: "run" },
+        { stage: "approve", label: "✅ Marcar como Concluído", type: "approve", variant: "primary" },
+        { stage: "deploy_vercel", label: "🔄 Redeploy (1 clique)", description: "Recompila e publica uma nova versão na nuvem gerenciada.", type: "run", variant: "secondary" },
+        { stage: "publish", label: "Exportar GitHub", description: "Opcional: exportar código para um repositório GitHub.", type: "publish", variant: "outline" },
       ];
     case "deploy_failed":
       return [
-        { stage: "deploy_vercel", label: "🔄 Re-deploy", description: "Tentar o deploy novamente no Vercel.", type: "run", variant: "primary" },
-        { stage: "publish", label: "Re-publicar no GitHub", type: "publish" },
+        { stage: "deploy_vercel", label: "🔄 Redeploy (1 clique)", description: "Tentar novo build e deploy gerenciado na nuvem (sem GitHub).", type: "run", variant: "primary" },
+        { stage: "publish", label: "Exportar GitHub", description: "Opcional: exportar código para um repositório GitHub.", type: "publish", variant: "outline" },
       ];
     // Background intelligence stages — all map to Runtime in the visible pipeline
     case "observing_product":

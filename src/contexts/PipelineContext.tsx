@@ -422,9 +422,17 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
           .eq("status", "running")
           .lt("created_at", staleThreshold);
 
-        const payload = {
+        const payload: Record<string, unknown> = {
           initiativeId,
           stage,
+          ...(stage === "deploy_vercel"
+            ? {
+                ...(currentOrg?.id ? { organizationId: currentOrg.id } : {}),
+                deploy_mode: "direct",
+                deploy_target: "vercel",
+                auto_repair: true,
+              }
+            : {}),
           ...(comment ? { comment } : {}),
           ...(publishParams || {}),
         };
@@ -566,6 +574,14 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
           build_repair: result.success
             ? `Build Repair: attempt ${result.attempt || 1}, ${result.patches_applied || 0} patches, commit ${(result.commit_sha || "").slice(0, 7)} ✅`
             : `Build Repair: attempt ${result.attempt || 1} falhou — ${result.message || "erro"} ❌`,
+          deploy_vercel:
+            result?.deploy_status === "deploying"
+              ? "🚀 Build iniciado na nuvem! Acompanhe os logs ao vivo abaixo."
+              : result?.deploy_status === "deploy_failed"
+                ? `❌ Deploy falhou${result?.error_message ? `: ${String(result.error_message).slice(0, 120)}` : " — verifique os logs abaixo."}`
+                : result?.deploy_status === "deployed"
+                  ? `🚀 App publicado online${result?.deploy_url ? `: ${result.deploy_url}` : "!"} ✅`
+                  : "🚀 Build iniciado na nuvem! Acompanhe os logs ao vivo abaixo.",
           // Background Intelligence (autonomous)
           observability: `System Intelligence: ${result.metrics_collected || 0} métricas coletadas ✅`,
           product_analytics: `System Intelligence: ${result.users_tracked || 0} usuários, ${result.events_analyzed || 0} eventos ✅`,
@@ -577,7 +593,12 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
           system_evolution: `System Evolution: ${result.improvements_applied || 0} melhorias aplicadas ✅`,
         };
         const label = stageLabels[stage] || "Concluído!";
-        toast({ title: label });
+        const isDestructiveToast =
+          stage === "deploy_vercel" && result?.deploy_status === "deploy_failed";
+        toast({
+          variant: isDestructiveToast ? "destructive" : "default",
+          title: label,
+        });
 
         // Add event for completed stages (not intermediate batch steps)
         const isFinalStep = stage !== "validation" || !result.batch_incomplete;
@@ -796,7 +817,7 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
         }
       }
     },
-    [toast, queryClient, addEvent, updateRunning, clearScheduledTimer]
+    [toast, queryClient, addEvent, updateRunning, clearScheduledTimer, currentOrg?.id]
   );
 
   const runStage = useCallback(

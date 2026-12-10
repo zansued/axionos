@@ -11,6 +11,7 @@ import { evaluateSecurityRules, PIPELINE_SECURITY_RULES, buildMatcherLogEntry, t
 import type { PublishConfirmation } from "../_shared/contracts/publish-confirmation.schema.ts";
 import { buildPublishError, sanitizeFileEntries, persistReview, generateCIWorkflow, type FileEntry } from "../_shared/publish-helpers.ts";
 import { atomicGitHubPush } from "../_shared/publish-github.ts";
+import { collectInitiativeBundle, ESSENTIAL_CRITICAL_FILES } from "../_shared/artifact-bundle-collector.ts";
 
 /**
  * Camada 6 — Release
@@ -142,31 +143,17 @@ Deno.serve(async (req) => {
   let totalTokens = 0, totalCost = 0;
 
   try {
-    // ── Collect artifacts (guard empty ID arrays before .in()) ──
-    const { data: stories } = await serviceClient.from("stories").select("id, title").eq("initiative_id", ctx.initiativeId);
-    const storyIds = (stories || []).map((s: any) => s.id);
-    const phases = storyIds.length > 0
-      ? (await serviceClient.from("story_phases").select("id").in("story_id", storyIds)).data || []
-      : [];
-    const phaseIds = phases.map((p: any) => p.id);
-    const subtasks = phaseIds.length > 0
-      ? (await serviceClient.from("story_subtasks").select("id, description, file_path, file_type").in("phase_id", phaseIds)).data || []
-      : [];
-
-    const subtaskFileMap = new Map<string, { file_path: string | null; file_type: string | null; description: string }>();
-    for (const st of subtasks) subtaskFileMap.set(st.id, { file_path: st.file_path, file_type: st.file_type, description: st.description });
-    const subtaskIds = subtasks.map((st: any) => st.id);
-
-    const { data: initiativeArtifacts } = await serviceClient.from("agent_outputs")
-      .select("id, type, summary, raw_output, subtask_id, status, agents(name, role)")
-      .eq("organization_id", ctx.organizationId)
-      .eq("initiative_id", ctx.initiativeId);
-
-    const subtaskIdSet = new Set(subtaskIds);
-    const artifacts = (initiativeArtifacts || []).filter((artifact: any) => {
-      if (subtaskIds.length === 0) return true;
-      return !artifact.subtask_id || subtaskIdSet.has(artifact.subtask_id);
+    // ── Phase 1: Shared artifact bundle collection, sanitization & pre-flight ──
+    await pipelineLog(ctx, "release_preflight_start", "Release Agent: Executando pre-flight checks...");
+    const bundle = await collectInitiativeBundle(serviceClient, ctx, initiative, {
+      allowUnapprovedFallback: false,
+      slugHint: repoSlug,
+      includeDependencyGovernance: false, // pipeline-publish runs detailed governance logging below
+      includeSecurityScan: false, // pipeline-publish runs detailed security matcher below
     });
+
+    const { artifacts, nonApproved, missingCritical, existingPaths } = bundle;
+    const fileEntries: FileEntry[] = bundle.files;
 
     if (!artifacts || artifacts.length === 0) {
       const noArtifactsMsg = "Nenhum artefato encontrado para publicar — execute o pipeline de execução primeiro.";
@@ -175,90 +162,14 @@ Deno.serve(async (req) => {
       return jsonResponse({ success: false, error: noArtifactsMsg, message: noArtifactsMsg, artifacts_found: 0 }, 400, req);
     }
 
-    // ═══ Sprint 205: Pre-flight — Validate critical files BEFORE masking with DETERMINISTIC_FILES ═══
-    const ESSENTIAL_CRITICAL_FILES = ["index.html", "package.json", "vite.config.ts"];
-    const CRITICAL_PUBLISH_FILES = [...ESSENTIAL_CRITICAL_FILES, "tsconfig.json"];
-    const artifactPaths = new Set<string>();
-    for (const art of artifacts) {
-      const raw = art.raw_output as any;
-      const si = art.subtask_id ? subtaskFileMap.get(art.subtask_id) : null;
-      const fp = raw?.file_path || si?.file_path;
-      if (fp) artifactPaths.add(fp);
-    }
-
-    const missingCritical = CRITICAL_PUBLISH_FILES.filter(f => !artifactPaths.has(f));
     if (missingCritical.length > 0) {
       await pipelineLog(ctx, "publish_critical_files_missing",
         `Arquivos críticos ausentes nos artefatos gerados: ${missingCritical.join(", ")}. Tentando resolver via scaffold.`,
         { missing: missingCritical });
     }
 
-    // ═══ PHASE 1: Pre-flight Checks ═══
-    await pipelineLog(ctx, "release_preflight_start", "Release Agent: Executando pre-flight checks...");
-
-    const approvedArtifacts = artifacts.filter((a: any) => a.status === "approved");
-    const nonApproved = artifacts.filter((a: any) => a.status !== "approved");
-    const fileEntries: FileEntry[] = [];
-
-    for (const art of approvedArtifacts) {
-      const raw = art.raw_output as any;
-      const si = art.subtask_id ? subtaskFileMap.get(art.subtask_id) : null;
-      const filePath = raw?.file_path || si?.file_path;
-      if (!filePath) continue;
-      let content = raw?.content || raw?.text || (typeof raw === "string" ? raw : "");
-      if (!content || content === "{}") continue;
-
-      const SOURCE_FILES = new Set(["src/main.tsx", "src/App.tsx", "src/index.css", "index.html"]);
-      if (DETERMINISTIC_FILES[filePath] && !SOURCE_FILES.has(filePath)) content = DETERMINISTIC_FILES[filePath];
-      if (filePath === "package.json") content = sanitizePackageJson(content);
-
-      fileEntries.push({ path: filePath, content, type: si?.file_type || art.type, summary: si?.description || art.summary || filePath });
-    }
-
-    if (fileEntries.length === 0) throw new Error("Nenhum arquivo aprovado pronto para publicação");
-
-    // ── Auto-inject foundation_scaffold + deterministic scaffold files ──
-    const existingPaths = new Set(fileEntries.map(f => f.path));
-    const foundationFiles: Array<{ path?: string; content?: string }> =
-      Array.isArray((initiative.discovery_payload as any)?.foundation_scaffold?.files)
-        ? (initiative.discovery_payload as any).foundation_scaffold.files
-        : [];
-    for (const ff of foundationFiles) {
-      if (ff?.path && typeof ff.content === "string" && ff.content.trim().length > 0 && !existingPaths.has(ff.path)) {
-        const content = ff.path === "package.json" ? sanitizePackageJson(ff.content) : ff.content;
-        fileEntries.push({ path: ff.path, content, type: "scaffold", summary: `Foundation scaffold: ${ff.path}` });
-        existingPaths.add(ff.path);
-      }
-    }
-
-    const SCAFFOLD_FILES = [
-      "index.html", "vite.config.ts", "tsconfig.json", "tsconfig.node.json",
-      "tsconfig.app.json", "postcss.config.js", "tailwind.config.js", "vercel.json",
-      ".nvmrc", ".node-version", "eslint.config.js", "public/_redirects", "netlify.toml",
-      "src/main.tsx", "src/App.tsx", "src/index.css",
-    ];
-    for (const sp of SCAFFOLD_FILES) {
-      if (!existingPaths.has(sp) && DETERMINISTIC_FILES[sp]) {
-        fileEntries.push({ path: sp, content: DETERMINISTIC_FILES[sp], type: "scaffold", summary: `Auto-injected: ${sp}` });
-        existingPaths.add(sp);
-      }
-    }
-
-    // Inject default package.json BEFORE detectMissingDependencies and runDependencyGovernance
-    if (!existingPaths.has("package.json")) {
-      const defaultPkg = {
-        name: repoSlug, version: "1.0.0", type: "module",
-        scripts: { dev: "vite", build: "vite build", preview: "vite preview" },
-        dependencies: { "react": "^18.3.1", "react-dom": "^18.3.1", "react-router-dom": "^6.30.0", "lucide-react": "^0.462.0", "tailwind-merge": "^2.6.0", "clsx": "^2.1.1", "class-variance-authority": "^0.7.1" },
-        devDependencies: { "vite": "^5.4.19", "@vitejs/plugin-react-swc": "^3.11.0", "typescript": "^5.8.3", "tailwindcss": "^3.4.17", "autoprefixer": "^10.4.21", "postcss": "^8.5.6", "@types/react": "^18.3.23", "@types/react-dom": "^18.3.7" },
-      };
-      fileEntries.push({
-        path: "package.json",
-        content: sanitizePackageJson(JSON.stringify(defaultPkg, null, 2)),
-        type: "scaffold",
-        summary: "Auto-injected: package.json",
-      });
-      existingPaths.add("package.json");
+    if (bundle.approvedCount === 0 || fileEntries.length === 0) {
+      throw new Error("Nenhum arquivo aprovado pronto para publicação");
     }
 
     // Verify essential entrypoints after scaffold resolution (abort if critical files remain missing)
@@ -267,34 +178,6 @@ Deno.serve(async (req) => {
       const msg = `Publicação abortada: arquivos críticos ausentes após resolução de scaffold — ${missingAfterScaffold.join(", ")}`;
       await pipelineLog(ctx, "publish_missing_critical_abort", msg, { missing: missingAfterScaffold });
       throw new Error(msg);
-    }
-
-    // ── Import Integrity Check ──
-    const allPublishedPaths = new Set(fileEntries.map(f => f.path));
-    const SOURCE_CHECK_FILES = ["src/main.tsx", "src/App.tsx"];
-    for (const srcFile of SOURCE_CHECK_FILES) {
-      const entry = fileEntries.find(f => f.path === srcFile);
-      if (entry && DETERMINISTIC_FILES[srcFile]) {
-        const broken = findBrokenRelativeImports(srcFile, entry.content, allPublishedPaths);
-        if (broken.length > 0) {
-          await pipelineLog(ctx, "import_integrity_fix",
-            `${srcFile} tem imports quebrados (${broken.join(", ")}). Substituindo por scaffold seguro.`);
-          entry.content = DETERMINISTIC_FILES[srcFile];
-          entry.type = "scaffold_fallback";
-        }
-      }
-    }
-
-    // ── Dependency Integrity Check ──
-    const packageJsonEntry = fileEntries.find(f => f.path === "package.json");
-    if (packageJsonEntry) {
-      const { missing } = detectMissingDependencies(fileEntries, packageJsonEntry.content);
-      if (missing.length > 0) {
-        await pipelineLog(ctx, "dependency_integrity_warning",
-          `Dependências ausentes: ${missing.join(", ")} — aplicando correção automática...`);
-        const fixed = autoFixMissingDependencies(packageJsonEntry.content, missing);
-        packageJsonEntry.content = sanitizePackageJson(fixed);
-      }
     }
 
     // AI Pre-flight

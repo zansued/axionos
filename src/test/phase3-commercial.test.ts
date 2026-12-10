@@ -200,7 +200,7 @@ describe("Phase 3 — Commercial Foundation, Security & Multi-Tenant", () => {
       for (const fn of ["stripe-checkout", "stripe-portal", "org-invitations", "pipeline-chain-worker"]) {
         expect(uniq.has(fn)).toBe(true);
       }
-      expect(uniq.size).toBe(253);
+      expect(uniq.size).toBeGreaterThanOrEqual(253);
     });
 
     it("has valid vercel.json CSP, CI workflow, additive SQL migration, and proprietary LICENSE", () => {

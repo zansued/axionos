@@ -759,3 +759,9 @@ verify_jwt = false
 
 [functions.stripe-portal]
 verify_jwt = false
+
+[functions.deploy-status]
+verify_jwt = false
+
+[functions.github-oauth-connect]
+verify_jwt = false
