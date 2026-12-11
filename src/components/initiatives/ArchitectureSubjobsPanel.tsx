@@ -131,8 +131,9 @@ export function ArchitectureSubjobsPanel({ initiativeId, jobId }: ArchitectureSu
       queryClient.invalidateQueries({ queryKey: ["architecture-subjobs", initiativeId] });
       setRetryingKey(null);
     },
-    onError: (err: any) => {
-      toast({ title: "Erro no retry", description: err.message, variant: "destructive" });
+    onError: (err: unknown) => {
+      const description = err instanceof Error ? err.message : String(err);
+      toast({ title: "Erro no retry", description, variant: "destructive" });
       setRetryingKey(null);
     },
   });
@@ -385,17 +386,28 @@ export function ArchitectureSubjobsPanel({ initiativeId, jobId }: ArchitectureSu
 function computeBottlenecks(subjobs: SubjobRow[]) {
   const failureCounts: Record<string, number> = {};
   let totalRetries = 0;
+  let failedCount = 0;
 
   for (const s of subjobs) {
     totalRetries += Math.max(0, (s.attempt_number || 1) - 1);
     const logs = Array.isArray(s.diagnostics_log) ? s.diagnostics_log : [];
+    let recordedFailureForSubjob = false;
     for (const log of logs) {
       if (log.failure_type) {
         failureCounts[log.failure_type] = (failureCounts[log.failure_type] || 0) + 1;
+        recordedFailureForSubjob = true;
       }
     }
     if (s.failure_type) {
       failureCounts[s.failure_type] = (failureCounts[s.failure_type] || 0) + 1;
+      recordedFailureForSubjob = true;
+    }
+    if (s.status === "failed" || s.status === "failed_timeout") {
+      failedCount += 1;
+      if (!recordedFailureForSubjob) {
+        const fallbackType = s.status === "failed_timeout" ? "failed_timeout" : "failed_unknown";
+        failureCounts[fallbackType] = (failureCounts[fallbackType] || 0) + 1;
+      }
     }
   }
 
@@ -423,10 +435,14 @@ function computeBottlenecks(subjobs: SubjobRow[]) {
 
   const sortedFailures = Object.entries(failureCounts).sort((a, b) => b[1] - a[1]);
   const mostFrequent = sortedFailures.length > 0 ? sortedFailures[0][0] : null;
+  const hasAnyFailure = failedCount > 0 || Object.keys(failureCounts).length > 0;
 
   if (mostFrequent === "failed_timeout") bottlenecks.push("Timeouts are the primary failure mode");
   else if (mostFrequent === "failed_parse") bottlenecks.push("JSON parse failures — model output quality issue");
   else if (mostFrequent === "failed_provider") bottlenecks.push("Provider errors — rate limiting or service degradation");
+  else if (hasAnyFailure) {
+    bottlenecks.push(`${failedCount || sortedFailures.reduce((sum, [, count]) => sum + count, 0)} subjob(s) failed during architecture synthesis`);
+  }
 
   let recommendation = "Pipeline is healthy — no immediate action needed.";
   if (mostFrequent === "failed_timeout") {
@@ -435,6 +451,8 @@ function computeBottlenecks(subjobs: SubjobRow[]) {
     recommendation = "Add structured output hints or switch to a model with better JSON adherence.";
   } else if (mostFrequent === "failed_provider") {
     recommendation = "Check provider status. Consider fallback provider or circuit breaker.";
+  } else if (hasAnyFailure) {
+    recommendation = "Existem subjobs com falha — revise o erro acima e clique em Retry ou Re-executar Arquitetura.";
   } else if (totalRetries > 3) {
     recommendation = "Retry storm detected. Review root cause before increasing retry limits.";
   } else if (promptSizes.length > 0 && promptSizes[0].est_tokens > 4000) {
@@ -449,5 +467,6 @@ function computeBottlenecks(subjobs: SubjobRow[]) {
     failure_type_counts: failureCounts,
     recommended_next_action: recommendation,
     total_retries: totalRetries,
+    failed_count: failedCount,
   };
 }

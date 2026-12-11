@@ -358,6 +358,7 @@ Deno.serve(async (req) => {
     message: "Architecture pipeline started in background",
     job_id: jobId,
     orchestration: "subjob_v1_bg",
+    background_pending: true,
   });
 });
 
@@ -425,12 +426,21 @@ Público-alvo: ${initiative.target_user || "A definir"}${brainBlock}`;
         for (const f of failed) {
           await blockDependents(serviceClient, jobId, f.subjob_key);
         }
+        subjobs = await getSubjobs(serviceClient, jobId);
         const synthSubjob = subjobs.find(s => s.subjob_key === "architecture.synthesis");
         if (synthSubjob && (synthSubjob.status === "blocked" || synthSubjob.status === "failed" || synthSubjob.status === "failed_timeout")) {
           const failedKeys = failed.map(f => f.subjob_key).join(", ");
-          await pipelineLog(ctx, "architecture_partial_failure", `Subjobs falharam: ${failedKeys}. Síntese bloqueada.`);
-          await updateInitiative(ctx, { stage_status: "architecting" as any });
-          await failJob(ctx, jobId, `Subjobs failed: ${failedKeys}`);
+          const firstError = failed.find(f => typeof f.error === "string" && f.error.trim().length > 0)?.error?.trim() || "";
+          const failSummary = firstError
+            ? `Subjobs failed (${failedKeys}): ${firstError.slice(0, 500)}`
+            : `Subjobs failed: ${failedKeys}`;
+          await pipelineLog(
+            ctx,
+            "architecture_partial_failure",
+            `Subjobs falharam: ${failedKeys}. Síntese bloqueada.${firstError ? ` Erro: ${firstError.slice(0, 300)}` : ""}`,
+          );
+          await updateInitiative(ctx, { stage_status: "architecture_ready" });
+          await failJob(ctx, jobId, failSummary);
           return;
         }
       }
@@ -640,8 +650,12 @@ Público-alvo: ${initiative.target_user || "A definir"}${brainBlock}`;
     if (!areAllComplete(subjobs)) {
       const failedList = hasAnyFailed(subjobs);
       const failedKeys = failedList.map(f => f.subjob_key).join(", ");
-      await updateInitiative(ctx, { stage_status: "architecting" as any });
-      await failJob(ctx, jobId, `Incomplete: failed subjobs: ${failedKeys || "deadlock"}`);
+      const firstError = failedList.find(f => typeof f.error === "string" && f.error.trim().length > 0)?.error?.trim() || "";
+      const failSummary = firstError
+        ? `Incomplete — failed subjobs (${failedKeys}): ${firstError.slice(0, 500)}`
+        : `Incomplete: failed subjobs: ${failedKeys || "deadlock"}`;
+      await updateInitiative(ctx, { stage_status: "architecture_ready" });
+      await failJob(ctx, jobId, failSummary);
       return;
     }
 
@@ -776,6 +790,65 @@ Público-alvo: ${initiative.target_user || "A definir"}${brainBlock}`;
       `Camada 2 concluída: ${totalTokens}t $${totalCost.toFixed(4)} ${totalDuration}ms`,
       { tokens: totalTokens, cost_usd: totalCost, duration_ms: totalDuration, bottleneck_summary: bottleneckSummary, budget_compliance: budgetCompliance }
     );
+
+    // Enqueue architecture_simulation ONLY after all architecture subjobs succeeded (idempotent)
+    try {
+      const { data: activeQueueRows } = await serviceClient
+        .from("pipeline_chain_queue")
+        .select("id")
+        .eq("initiative_id", ctx.initiativeId)
+        .eq("next_stage", "architecture_simulation")
+        .in("status", ["pending", "processing"])
+        .limit(1);
+
+      if (!activeQueueRows || activeQueueRows.length === 0) {
+        const nowIso = new Date().toISOString();
+        const { error: enqueueErr } = await serviceClient
+          .from("pipeline_chain_queue")
+          .insert({
+            initiative_id: ctx.initiativeId,
+            organization_id: ctx.organizationId,
+            next_stage: "architecture_simulation",
+            status: "pending",
+            run_after: nowIso,
+            triggered_by: ctx.userId,
+            updated_at: nowIso,
+          });
+
+        if (
+          enqueueErr &&
+          enqueueErr.code !== "23505" &&
+          !(enqueueErr.message ?? "").toLowerCase().includes("duplicate key")
+        ) {
+          console.error("[pipeline-architecture] Failed to enqueue architecture_simulation:", enqueueErr.message);
+        }
+      }
+
+      const supabaseUrl = Deno.env.get("SUPABASE_URL") || "";
+      const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
+      if (supabaseUrl && serviceRoleKey) {
+        const tickPromise = fetch(`${supabaseUrl}/functions/v1/pipeline-chain-worker`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${serviceRoleKey}`,
+          },
+          body: JSON.stringify({ action: "tick" }),
+        })
+          .then((resp) => resp.body?.cancel().catch(() => {}))
+          .catch((tickErr) => {
+            console.warn("[pipeline-architecture] Non-blocking chain-worker tick failed:", tickErr);
+          });
+
+        // @ts-ignore — EdgeRuntime.waitUntil is available in Deno Deploy / Supabase Edge
+        if (typeof EdgeRuntime !== "undefined" && EdgeRuntime.waitUntil) {
+          // @ts-ignore
+          EdgeRuntime.waitUntil(tickPromise);
+        }
+      }
+    } catch (chainErr) {
+      console.warn("[pipeline-architecture] Failed to chain architecture_simulation:", chainErr);
+    }
 
     await pipelineLog(ctx, "pipeline_architecture_simulation_queued",
       "🌀 Architecture Simulation queued as next stage");

@@ -51,6 +51,8 @@ interface StageInvokeResult {
   success?: boolean;
   error?: string;
   message?: string;
+  background_pending?: boolean;
+  orchestration?: string;
   stories?: unknown[];
   stories_created?: number;
   [key: string]: unknown;
@@ -377,7 +379,10 @@ async function processQueueTick(
 
     // Check AUTO_CHAIN progression
     let chainedStage: string | null = null;
-    const nextChain = getNextChainedStage(row.next_stage);
+    const isBackgroundPending =
+      invocation.payload.background_pending === true ||
+      invocation.payload.orchestration === "subjob_v1_bg";
+    const nextChain = isBackgroundPending ? null : getNextChainedStage(row.next_stage);
     if (nextChain && isCanonicalStage(nextChain.nextStage)) {
       let allowChain = true;
 
@@ -421,6 +426,25 @@ async function processQueueTick(
       outcome: "completed",
       chained_stage: chainedStage,
     });
+  }
+
+  // Kick off follow-up tick whenever new stages were chained so progression
+  // does not stall waiting for pg_cron.
+  if (summary.chained > 0) {
+    scheduleWaitUntil(
+      fetch(`${supabaseUrl}/functions/v1/pipeline-chain-worker`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${serviceRoleKey}`,
+        },
+        body: JSON.stringify({ action: "tick" }),
+      })
+        .then((resp) => resp.body?.cancel().catch(() => {}))
+        .catch((err) => {
+          console.warn("[pipeline-chain-worker] Follow-up tick failed:", err);
+        })
+    );
   }
 
   return summary;

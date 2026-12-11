@@ -44,8 +44,32 @@ export function estimateTokens(chars: number): number {
 /** Classify failure type from error message */
 export function classifyFailure(error: string): FailureType {
   const lower = error.toLowerCase();
-  if (lower.includes("timeout") || lower.includes("exceeded")) return "failed_timeout";
-  if (lower.includes("rate limit") || lower.includes("429") || lower.includes("503") || lower.includes("502") || lower.includes("provider")) return "failed_provider";
+  if (
+    lower.includes("timeout") ||
+    lower.includes("timed out") ||
+    (lower.includes("exceeded") &&
+      !lower.includes("quota") &&
+      !lower.includes("rate limit") &&
+      !lower.includes("429"))
+  ) {
+    return "failed_timeout";
+  }
+  if (
+    lower.includes("rate limit") ||
+    lower.includes("429") ||
+    lower.includes("503") ||
+    lower.includes("502") ||
+    lower.includes("401") ||
+    lower.includes("402") ||
+    lower.includes("403") ||
+    lower.includes("404") ||
+    lower.includes("model_not_found") ||
+    lower.includes("credits/auth") ||
+    lower.includes("invalid_request_error") ||
+    lower.includes("provider")
+  ) {
+    return "failed_provider";
+  }
   if (lower.includes("json") || lower.includes("parse") || lower.includes("unexpected token") || lower.includes("syntaxerror")) return "failed_parse";
   if (lower.includes("persist") || lower.includes("insert") || lower.includes("update") || lower.includes("database")) return "failed_persistence";
   if (lower.includes("cleanup") || lower.includes("stuck")) return "failed_cleanup";

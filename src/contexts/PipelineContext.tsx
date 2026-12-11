@@ -59,6 +59,8 @@ interface PipelineStageResult {
   status?: string;
   job_id?: string;
   success?: boolean;
+  background_pending?: boolean;
+  orchestration?: string;
   opportunities_found?: number;
   viability_score?: number;
   demand_level?: string;
@@ -746,16 +748,20 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
           portfolio_management: `Portfolio: ${result.products_managed || 0} produtos gerenciados ✅`,
           system_evolution: `System Evolution: ${result.improvements_applied || 0} melhorias aplicadas ✅`,
         };
+        const isBackgroundPending =
+          result.background_pending === true || result.orchestration === "subjob_v1_bg";
         const label = stageLabels[stage] || "Concluído!";
         const isDestructiveToast =
           stage === "deploy_vercel" && result?.deploy_status === "deploy_failed";
-        toast({
-          variant: isDestructiveToast ? "destructive" : "default",
-          title: label,
-        });
+        if (!isBackgroundPending) {
+          toast({
+            variant: isDestructiveToast ? "destructive" : "default",
+            title: label,
+          });
+        }
 
-        // Add event for completed stages (not intermediate batch steps)
-        const isFinalStep = stage !== "validation" || !result.batch_incomplete;
+        // Add event for completed stages (not intermediate batch steps or background-pending launches)
+        const isFinalStep = !isBackgroundPending && (stage !== "validation" || !result.batch_incomplete);
         if (isFinalStep && !["approve", "reject"].includes(stage)) {
           addEvent(initiativeId, stage, label);
         }
@@ -860,6 +866,13 @@ export function PipelineProvider({ children }: { children: ReactNode }) {
           architecture_evolution:   { fn: "portfolio_management",      label: "📂 Portfolio Management" },
           portfolio_management:     { fn: "system_evolution",          label: "🌐 System Evolution" },
         };
+
+        if (result.background_pending === true || result.orchestration === "subjob_v1_bg") {
+          toast({
+            title: "🏗️ Arquitetura iniciada em background (5 subjobs) — a próxima etapa rodará automaticamente ao concluir.",
+          });
+          return;
+        }
 
         const nextChain = AUTO_CHAIN[stage];
         if (nextChain && result.success) {

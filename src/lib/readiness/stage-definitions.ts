@@ -88,7 +88,7 @@ const architectureChecks: StageCheckFn[] = [
     key: "architecture_generated",
     label: "Architecture plan generated",
     required: true,
-    status: i.architecture_content || i.blueprint ? "pass" : "fail",
+    status: i.architecture_content?.trim() ? "pass" : "fail",
     explanation: "Architecture must be synthesized before engineering.",
     action: "Run the architecture pipeline stage.",
   }),
@@ -206,10 +206,10 @@ const deployChecks: StageCheckFn[] = [
   (i) => ({
     key: "repo_connected",
     label: "Repository connected",
-    required: true,
-    status: i.repo_url ? "pass" : "fail",
-    explanation: "Code must be published to a repository before deployment.",
-    action: "Publish code to create a repository.",
+    required: false,
+    status: i.repo_url ? "pass" : "unknown",
+    explanation: "Optional: GitHub repository connection enables PR export (1-click managed deploy works without GitHub).",
+    action: "Export to GitHub (optional) or use 1-click deploy.",
   }),
   (i) => ({
     key: "build_passing",
@@ -232,10 +232,10 @@ const deployChecks: StageCheckFn[] = [
   (i) => ({
     key: "commit_pushed",
     label: "Code committed",
-    required: true,
-    status: i.commit_hash ? "pass" : "fail",
-    explanation: "Code must be committed before deploy.",
-    action: "Publish code to repository.",
+    required: false,
+    status: i.commit_hash ? "pass" : "unknown",
+    explanation: "Optional: only required when exporting to a GitHub repository.",
+    action: "Publish code to repository (optional).",
   }),
   (i) => ({
     key: "monitoring_configured",
@@ -295,23 +295,28 @@ const runtimeChecks: StageCheckFn[] = [
 export const STAGE_DEFINITIONS: StageDefinition[] = [
   {
     stage: "idea",
-    matchStatuses: ["draft"],
+    matchStatuses: ["draft", "idea"],
     checks: ideaChecks,
   },
   {
     stage: "discovery",
     matchStatuses: [
-      "opportunity_discovered", "market_signals_analyzing", "market_signals_analyzed",
-      "product_validating", "product_validated", "revenue_strategizing", "revenue_strategized",
-      "discovered",
+      "discovery_ready", "discovering", "comprehending", "discovered",
+      "opportunity_discovering", "opportunity_discovered",
+      "analyzing_market_signals", "market_signals_analyzing", "market_signals_analyzed",
+      "validating_product", "product_validating", "product_validated",
+      "strategizing_revenue", "revenue_strategizing", "revenue_strategized",
     ],
     checks: discoveryChecks,
   },
   {
     stage: "architecture",
     matchStatuses: [
-      "architecting", "architecture_ready", "architected", "architecture_simulated",
-      "preventive_validated", "bootstrap_planned", "scaffolded", "foundation_scaffolded",
+      "architecting", "architecture_ready", "architected",
+      "simulating_architecture", "architecture_simulated",
+      "validating_architecture", "validating_preventive", "architecture_validated", "preventive_validated",
+      "bootstrapping", "bootstrapped", "planning_bootstrap", "bootstrap_planned",
+      "scaffolding", "scaffolded", "foundation_scaffolded",
       "simulating_modules", "modules_simulated", "module_graph_simulated",
       "analyzing_dependencies", "dependencies_analyzed",
       "bootstrapping_schema", "schema_bootstrapped", "provisioning_db", "db_provisioned",
@@ -324,19 +329,21 @@ export const STAGE_DEFINITIONS: StageDefinition[] = [
   {
     stage: "engineering",
     matchStatuses: [
-      "squad_ready", "squad_formed", "planning_ready", "planning", "planned", "in_progress", "executing",
+      "squad_ready", "forming_squad", "squad_formed",
+      "planning_ready", "planning", "planned",
+      "in_progress", "executing", "coding", "engineering",
     ],
     checks: engineeringChecks,
   },
   {
     stage: "validation",
-    matchStatuses: ["validating"],
+    matchStatuses: ["validating", "repairing_build", "build_repaired", "repair_failed"],
     checks: validationChecks,
   },
   {
     stage: "deploy",
     matchStatuses: [
-      "ready_to_publish", "published", "deploying", "deployed", "deploy_failed",
+      "ready_to_publish", "publishing", "published", "deploying", "deployed", "deploy_failed",
     ],
     checks: deployChecks,
   },

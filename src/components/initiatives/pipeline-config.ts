@@ -209,8 +209,8 @@ export function getAvailableActions(stageStatus: string): StageAction[] {
     // ── Stage 01: Idea Intake ──
     case "draft":
       return [
-        { stage: "opportunity_discovery", label: "🔍 Iniciar Opportunity Discovery", type: "run" },
-        { stage: "comprehension", label: "⏩ Pular para Compreensão (v2)", type: "run" },
+        { stage: "comprehension", label: "🚀 Iniciar Construção (Automático)", type: "run", variant: "primary" },
+        { stage: "opportunity_discovery", label: "🔍 Discovery de Mercado (Opcional)", type: "run", variant: "outline" },
       ];
 
     // ── Stage 02: Opportunity Discovery ──

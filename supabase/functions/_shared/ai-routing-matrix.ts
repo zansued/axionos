@@ -71,6 +71,7 @@ export const CANONICAL_MODELS = {
   GPT5_MINI: "gpt-5-mini",
   GPT5_4: "gpt-5.4",
   GPT5_NANO: "gpt-5-nano",
+  GPT4O_MINI: "gpt-4o-mini",
   TEXT_EMBEDDING_3_SMALL: "text-embedding-3-small",
 
   // Gateway-prefixed variants (for Lovable AI Gateway)
@@ -321,15 +322,15 @@ export const ROUTING_MATRIX: Record<TaskClass, RoutingMatrixEntry> = {
     defaultProvider: "openai",
     defaultModel: CANONICAL_MODELS.GPT5_MINI,
     gatewayModel: CANONICAL_MODELS.GATEWAY_GPT5_MINI,
-    fallbackProvider: null,
-    fallbackModel: null,
+    fallbackProvider: "deepseek",
+    fallbackModel: CANONICAL_MODELS.DEEPSEEK_CHAT,
     premiumModel: CANONICAL_MODELS.GPT5_4,
     tier: "high_confidence",
     complexity: "medium",
     structureStrictness: "high",
     costSensitivity: "low",
     reliabilityRequirement: "critical",
-    notes: "Structure reliability takes priority over cost. No DeepSeek fallback for schema.",
+    notes: "Structure reliability takes priority over cost. Falls back to DeepSeek if OpenAI is unavailable or lacks model access.",
   },
 
   user_facing_response: {
@@ -357,15 +358,15 @@ export const ROUTING_MATRIX: Record<TaskClass, RoutingMatrixEntry> = {
     defaultProvider: "openai",
     defaultModel: CANONICAL_MODELS.GPT5_MINI,
     gatewayModel: CANONICAL_MODELS.GATEWAY_GPT5_MINI,
-    fallbackProvider: null,
-    fallbackModel: null,
+    fallbackProvider: "deepseek",
+    fallbackModel: CANONICAL_MODELS.DEEPSEEK_REASONER,
     premiumModel: CANONICAL_MODELS.GPT5_4,
     tier: "high_confidence",
     complexity: "high",
     structureStrictness: "high",
     costSensitivity: "low",
     reliabilityRequirement: "critical",
-    notes: "Governance-sensitive, reliability-first. No cheap fallback.",
+    notes: "Governance-sensitive, reliability-first. Falls back to DeepSeek Reasoner if OpenAI is unavailable.",
   },
 
   architecture_reasoning: {
@@ -375,15 +376,15 @@ export const ROUTING_MATRIX: Record<TaskClass, RoutingMatrixEntry> = {
     defaultProvider: "openai",
     defaultModel: CANONICAL_MODELS.GPT5_MINI,
     gatewayModel: CANONICAL_MODELS.GATEWAY_GPT5_MINI,
-    fallbackProvider: null,
-    fallbackModel: null,
+    fallbackProvider: "deepseek",
+    fallbackModel: CANONICAL_MODELS.DEEPSEEK_REASONER,
     premiumModel: CANONICAL_MODELS.GPT5_4,
     tier: "high_confidence",
     complexity: "high",
     structureStrictness: "high",
     costSensitivity: "low",
     reliabilityRequirement: "critical",
-    notes: "High-value reasoning, avoid cheap default. Escalate to premium for critical.",
+    notes: "High-value reasoning, OpenAI primary with DeepSeek Reasoner fallback on provider/model unavailability.",
   },
 
   // ── Premium Tier (GPT-5.4 default) ────────────────────
@@ -395,15 +396,15 @@ export const ROUTING_MATRIX: Record<TaskClass, RoutingMatrixEntry> = {
     defaultProvider: "openai",
     defaultModel: CANONICAL_MODELS.GPT5_4,
     gatewayModel: CANONICAL_MODELS.GATEWAY_GPT5_4,
-    fallbackProvider: "openai",
-    fallbackModel: CANONICAL_MODELS.GPT5_MINI,
+    fallbackProvider: "deepseek",
+    fallbackModel: CANONICAL_MODELS.DEEPSEEK_REASONER,
     premiumModel: null,
     tier: "premium",
     complexity: "critical",
     structureStrictness: "high",
     costSensitivity: "low",
     reliabilityRequirement: "critical",
-    notes: "Explicit premium path only. Reserved for rare high-stakes cases.",
+    notes: "Explicit premium path only. Falls back to DeepSeek Reasoner if OpenAI is unavailable.",
   },
 };
 
@@ -595,12 +596,16 @@ export const MODEL_INPUT_OUTPUT_COST_PER_M: Record<string, { input: number; outp
   [CANONICAL_MODELS.GPT5_NANO]: { input: 0.05, output: 0.40 },
   [CANONICAL_MODELS.GPT5_MINI]: { input: 0.25, output: 2.00 },
   [CANONICAL_MODELS.GPT5_4]: { input: 2.50, output: 10.00 },
+  [CANONICAL_MODELS.GPT4O_MINI]: { input: 0.15, output: 0.60 },
   [CANONICAL_MODELS.GATEWAY_GPT5_NANO]: { input: 0.05, output: 0.40 },
   [CANONICAL_MODELS.GATEWAY_GPT5_MINI]: { input: 0.25, output: 2.00 },
   [CANONICAL_MODELS.GATEWAY_GPT5_4]: { input: 2.50, output: 10.00 },
   "gpt-5.2": { input: 2.50, output: 10.00 },
   [CANONICAL_MODELS.TEXT_EMBEDDING_3_SMALL]: { input: 0.02, output: 0 },
 };
+
+/** Alias for split input/output model pricing per 1M tokens (USD) */
+export const MODEL_PRICING = MODEL_INPUT_OUTPUT_COST_PER_M;
 
 /** Cost per token by model (blended fallback when split usage is unavailable, in USD) */
 export const MODEL_COST_PER_TOKEN: Record<string, number> = {
@@ -609,6 +614,7 @@ export const MODEL_COST_PER_TOKEN: Record<string, number> = {
   [CANONICAL_MODELS.GPT5_NANO]: 0.0000003,              // ~$0.30/M
   [CANONICAL_MODELS.GPT5_MINI]: 0.0000006,              // ~$0.60/M
   [CANONICAL_MODELS.GPT5_4]: 0.000003,                  // ~$3.00/M
+  [CANONICAL_MODELS.GPT4O_MINI]: 0.0000003,             // ~$0.30/M
   [CANONICAL_MODELS.GATEWAY_GPT5_NANO]: 0.0000003,
   [CANONICAL_MODELS.GATEWAY_GPT5_MINI]: 0.0000006,
   [CANONICAL_MODELS.GATEWAY_GPT5_4]: 0.000003,

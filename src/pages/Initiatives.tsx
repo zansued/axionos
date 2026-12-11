@@ -221,7 +221,7 @@ export default function Initiatives() {
     refetchInterval: selectedIsProcessing ? 5000 : false,
   });
 
-  const { data: initiativeStories = [] } = useQuery({
+  const { data: initiativeStories = [], isLoading: isLoadingStories } = useQuery({
     queryKey: ["initiative-stories", selectedId],
     queryFn: async () => {
       if (!selectedId) return [];
@@ -290,10 +290,24 @@ export default function Initiatives() {
       if (error) throw error;
       return data;
     },
-    onSuccess: (data) => {
+    onSuccess: (data, variables) => {
       queryClient.invalidateQueries({ queryKey: ["initiatives"] });
       setSelectedId(data.id);
-      toast({ title: t("initiatives.created") });
+      if (variables.auto_start !== false) {
+        const initialStage =
+          variables.start_mode === "venture_discovery"
+            ? "opportunity_discovery"
+            : "comprehension";
+        toast({
+          title:
+            locale === "en-US"
+              ? "Initiative created — starting automatic build..."
+              : "Iniciativa criada — iniciando construção automática...",
+        });
+        runStage(data.id, initialStage);
+      } else {
+        toast({ title: t("initiatives.created") });
+      }
     },
     onError: (e: unknown) => toast({ variant: "destructive", title: t("common.error"), description: getUserFriendlyError(e) }),
   });
@@ -406,6 +420,7 @@ export default function Initiatives() {
               initiative={selected}
               jobs={jobs}
               stories={initiativeStories}
+              isLoadingStories={isLoadingStories}
               runningStage={runningStage}
               gitConnections={gitConnections}
               onRunStage={(stage, comment, publishParams) => runStage(selected.id, stage, comment, publishParams)}

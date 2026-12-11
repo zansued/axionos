@@ -14,6 +14,8 @@ export interface InitiativeBrief {
     ui_framework?: string;
   };
   deployment_target: string;
+  auto_start?: boolean;
+  start_mode?: "express" | "venture_discovery";
   // AI-generated fields
   market_opportunity?: string;
   competitor_insights?: string;
@@ -53,10 +55,40 @@ export interface AIBlueprint {
 }
 
 export const GENERATION_INTENTS = [
-  { value: "discovery" as const, label: "Just validate the idea", description: "Quick market & feasibility check", icon: "🔍" },
-  { value: "prd_architecture" as const, label: "Plan & architect it", description: "Full PRD + technical architecture", icon: "📐" },
-  { value: "prd_arch_stories" as const, label: "Plan with task breakdown", description: "PRD + architecture + dev stories", icon: "📋" },
-  { value: "full_pipeline" as const, label: "Build it for me", description: "End-to-end: plan, code, validate & deploy", icon: "🚀", badge: "Recommended" },
+  {
+    value: "discovery" as const,
+    label: "Just validate the idea",
+    labelPt: "Só validar a ideia",
+    description: "Quick market & feasibility check",
+    descriptionPt: "Análise rápida de mercado e viabilidade",
+    icon: "🔍",
+  },
+  {
+    value: "prd_architecture" as const,
+    label: "Plan & architect it",
+    labelPt: "Planejar e arquitetar",
+    description: "Full PRD + technical architecture",
+    descriptionPt: "PRD completo + arquitetura técnica",
+    icon: "📐",
+  },
+  {
+    value: "prd_arch_stories" as const,
+    label: "Plan with task breakdown",
+    labelPt: "Planejar com tarefas",
+    description: "PRD + architecture + dev stories",
+    descriptionPt: "PRD + arquitetura + stories de dev",
+    icon: "📋",
+  },
+  {
+    value: "full_pipeline" as const,
+    label: "Build it for me",
+    labelPt: "Construir para mim",
+    description: "End-to-end: plan, code, validate & deploy",
+    descriptionPt: "Ponta a ponta: planejar, codar, validar e publicar",
+    icon: "🚀",
+    badge: "Recommended",
+    badgePt: "Recomendado",
+  },
 ] as const;
 
 export const INTEGRATION_OPTIONS = [

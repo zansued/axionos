@@ -10,9 +10,11 @@ import { estimateTokenCost, CANONICAL_MODELS } from "./ai-routing-matrix.ts";
 import { isReasoningOrGpt5Model, usesMaxCompletionTokens } from "./text-encoding.ts";
 
 const DEFAULT_FETCH_TIMEOUT_MS = 45_000;
+const OPENAI_API_URL = "https://api.openai.com/v1/chat/completions";
+const DEEPSEEK_API_URL = "https://api.deepseek.com/v1/chat/completions";
 const LOVABLE_GATEWAY_URL = "https://ai.gateway.lovable.dev/v1/chat/completions";
 const DETERMINISTIC_4XX_STATUSES = new Set([400, 401, 402, 403, 404, 422]);
-const PROVIDER_FALLBACK_4XX_STATUSES = new Set([401, 402, 403]);
+const PROVIDER_FALLBACK_4XX_STATUSES = new Set([401, 402, 403, 404]);
 const MISSING_KEY_ERROR =
   "AI API key não configurada. Defina OPENAI_API_KEY, DEEPSEEK_API_KEY ou LOVABLE_API_KEY nas variáveis de ambiente do Supabase.";
 
@@ -220,11 +222,19 @@ export async function callAI(
   });
   logRoutingDecision(routing.metadata);
 
-  // Only include configs with a non-empty key matching their target provider URL.
+  // Build a deduplicated multi-step fallback chain with valid keys matching each target provider URL.
   // Never inject a caller-supplied key onto a mismatched provider URL.
   const configs: ProviderConfig[] = [];
+  const pushUniqueConfig = (candidate: ProviderConfig | undefined) => {
+    if (!candidate || !candidate.key) return;
+    if (!configs.some((c) => c.url === candidate.url && c.model === candidate.model)) {
+      configs.push(candidate);
+    }
+  };
+
+  // 1. Primary provider from router
   if (routing.primary.key) {
-    configs.push(routing.primary);
+    pushUniqueConfig(routing.primary);
   } else {
     const trimmedCallerKey = (apiKey || "").trim();
     if (
@@ -232,18 +242,61 @@ export async function callAI(
       routing.primary.url === LOVABLE_GATEWAY_URL &&
       !trimmedCallerKey.startsWith("sk-")
     ) {
-      configs.push({
+      pushUniqueConfig({
         url: routing.primary.url,
         key: trimmedCallerKey,
         model: routing.primary.model,
       });
     }
   }
+
+  // 2. If primary targets OpenAI with a gpt-5* model, add gpt-4o-mini immediately after
+  //    so OpenAI accounts without GPT-5 project access degrade cleanly on 403/404.
   if (
-    routing.fallback?.key &&
-    !configs.some((c) => c.url === routing.fallback!.url && c.model === routing.fallback!.model)
+    routing.primary.key &&
+    routing.primary.url === OPENAI_API_URL &&
+    routing.primary.model.startsWith("gpt-5")
   ) {
-    configs.push(routing.fallback);
+    pushUniqueConfig({
+      url: routing.primary.url,
+      key: routing.primary.key,
+      model: CANONICAL_MODELS.GPT4O_MINI,
+    });
+  }
+
+  // 3. Router fallback (when key present & distinct)
+  if (routing.fallback?.key) {
+    pushUniqueConfig(routing.fallback);
+    if (
+      routing.fallback.url === OPENAI_API_URL &&
+      routing.fallback.model.startsWith("gpt-5")
+    ) {
+      pushUniqueConfig({
+        url: routing.fallback.url,
+        key: routing.fallback.key,
+        model: CANONICAL_MODELS.GPT4O_MINI,
+      });
+    }
+  }
+
+  // 4. DeepSeek direct fallback (if configured and not already in chain)
+  const deepseekKey = Deno.env.get("DEEPSEEK_API_KEY")?.trim();
+  if (deepseekKey && !configs.some((c) => c.url === DEEPSEEK_API_URL)) {
+    pushUniqueConfig({
+      url: DEEPSEEK_API_URL,
+      key: deepseekKey,
+      model: usePro ? CANONICAL_MODELS.DEEPSEEK_REASONER : CANONICAL_MODELS.DEEPSEEK_CHAT,
+    });
+  }
+
+  // 5. Lovable AI Gateway last-resort fallback (if configured and not already in chain)
+  const lovableKey = Deno.env.get("LOVABLE_API_KEY")?.trim();
+  if (lovableKey && !configs.some((c) => c.url === LOVABLE_GATEWAY_URL)) {
+    pushUniqueConfig({
+      url: LOVABLE_GATEWAY_URL,
+      key: lovableKey,
+      model: CANONICAL_MODELS.GATEWAY_GPT5_MINI,
+    });
   }
 
   if (configs.length === 0) {
@@ -401,7 +454,8 @@ export async function callAI(
             console.warn(
               `[ai-client] ${resp.status} from ${cfg.model}: ${t} — skipping retries, trying fallback provider`,
             );
-            lastError = new NonRetryableAIError(`AI credits/auth error ${resp.status}: ${t}`, resp.status, true);
+            const errPrefix = resp.status === 404 ? "AI model/provider error" : "AI credits/auth error";
+            lastError = new NonRetryableAIError(`${errPrefix} ${resp.status}: ${t}`, resp.status, true);
             break;
           }
           throw new NonRetryableAIError(`AI error ${resp.status}: ${t}`, resp.status, false);
@@ -525,7 +579,9 @@ export async function callAI(
     }
 
     if (cfgIdx < configs.length - 1 && !abortSignal?.aborted) {
-      console.warn(`[ai-router] Primary provider ${cfg.model} exhausted, falling back to next provider`);
+      console.warn(
+        `[ai-router] Provider ${cfg.model} exhausted, falling back to ${configs[cfgIdx + 1].model}`,
+      );
     }
   }
 

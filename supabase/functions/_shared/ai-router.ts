@@ -218,6 +218,45 @@ function buildConfig(
   }
 }
 
+/** Pick an alternative available direct provider (deepseek <-> openai) for resilient cross-provider fallback. */
+function resolveCrossProviderFallback(
+  primaryProvider: ProviderName,
+  primary: ProviderConfig,
+  matrixEntry: RoutingMatrixEntry,
+  tier: RoutingTier,
+): { config: ProviderConfig; provider: ProviderName } | null {
+  if (
+    matrixEntry.taskClass === "embedding_generation" ||
+    primary.model === CANONICAL_MODELS.TEXT_EMBEDDING_3_SMALL
+  ) {
+    return null;
+  }
+
+  const altProviders: ProviderName[] =
+    primaryProvider === "openai"
+      ? ["deepseek"]
+      : primaryProvider === "deepseek"
+        ? ["openai"]
+        : ["openai", "deepseek"];
+
+  for (const altProvider of altProviders) {
+    if (!isAvailable(altProvider)) continue;
+    const altModel = defaultModelForProvider(altProvider, tier, false);
+    const altTier: RoutingTier =
+      altModel === CANONICAL_MODELS.GPT5_NANO
+        ? "economy"
+        : altModel === CANONICAL_MODELS.GPT5_MINI || altModel === CANONICAL_MODELS.DEEPSEEK_CHAT
+          ? "balanced"
+          : tier;
+    const candidate = buildConfig(altProvider, altModel, matrixEntry, altTier);
+    if (candidate.key && (candidate.url !== primary.url || candidate.model !== primary.model)) {
+      return { config: candidate, provider: altProvider };
+    }
+  }
+
+  return null;
+}
+
 // ─────────────────────────────────────────────
 // §3  Heuristic Complexity Analysis
 // ─────────────────────────────────────────────
@@ -293,8 +332,10 @@ export function routeRequest(options: RouteOptions = {}): RoutingResult {
 
     if (isAvailable(requestedProvider)) {
       const config = buildConfig(requestedProvider, forceModel, matrixEntry, effectiveTier, true);
+      const autoFallback = resolveCrossProviderFallback(requestedProvider, config, matrixEntry, effectiveTier);
       return {
         primary: config,
+        fallback: autoFallback?.config,
         metadata: {
           provider: requestedProvider,
           model: config.model,
@@ -304,6 +345,7 @@ export function routeRequest(options: RouteOptions = {}): RoutingResult {
           reason: `Forced model: ${forceModel}`,
           confidenceTarget: TIER_CONFIDENCE_MAP[effectiveTier],
           fallbackUsed: false,
+          fallbackProvider: autoFallback?.provider,
           estimatedCostMultiplier: TIER_COST_MULTIPLIER[effectiveTier],
         },
       };
@@ -483,6 +525,15 @@ export function routeRequest(options: RouteOptions = {}): RoutingResult {
     if (candidate.key && (candidate.url !== primary.url || candidate.model !== primary.model)) {
       fallback = candidate;
       resolvedFallbackProvider = fallbackProvider;
+    }
+  }
+
+  // Guarantee a working cross-provider fallback whenever an alternative direct provider key exists
+  if (!fallback) {
+    const autoFallback = resolveCrossProviderFallback(resolvedProvider, primary, matrixEntry, tier);
+    if (autoFallback) {
+      fallback = autoFallback.config;
+      resolvedFallbackProvider = autoFallback.provider;
     }
   }
 

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, type ComponentType, type ReactNode } from "react";
+import { useState, useEffect, useCallback, useRef, type ComponentType, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { AnimatedTooltip, type TooltipItem } from "@/components/ui/animated-tooltip";
@@ -17,10 +17,13 @@ import {
   DialogHeader, DialogTitle,
 } from "@/components/ui/dialog";
 import {
+  Collapsible, CollapsibleContent, CollapsibleTrigger,
+} from "@/components/ui/collapsible";
+import {
   Brain, Users, FileText, Cpu, Loader2, Target, TrendingUp, Shield,
   Layers, AlertTriangle, ArrowRight, Sparkles, Rocket, BookOpen,
   CheckCircle2, Clock, DollarSign, Zap, RotateCcw, GitBranch, ExternalLink,
-  Download, Globe, Trash2
+  Download, Globe, Trash2, ChevronDown, ChevronRight, Wrench
 } from "lucide-react";
 import { InitiativeCodePreview } from "./InitiativeCodePreview";
 import { AgentMessagesTimeline } from "./AgentMessagesTimeline";
@@ -36,7 +39,7 @@ import { InitiativeOutcomeCard } from "./InitiativeOutcomeCard";
 import { RepairEvidenceCard } from "./RepairEvidenceCard";
 import { RepairRoutingCard } from "./RepairRoutingCard";
 import { ArchitectureSubjobsPanel } from "./ArchitectureSubjobsPanel";
-import { MACRO_STAGES, getMacroStageIndex, getAvailableActions, RISK_COLORS } from "./pipeline-config";
+import { getMacroStageIndex, getAvailableActions, RISK_COLORS } from "./pipeline-config";
 import PipelineGraphView from "./PipelineGraphView";
 import { ReadinessPanel } from "./ReadinessPanel";
 import { ArtifactReviewPanel } from "./ArtifactReviewPanel";
@@ -233,6 +236,7 @@ interface InitiativeDetailProps {
   initiative: InitiativeRecord;
   jobs: InitiativeJobRecord[];
   stories?: StoryRecord[];
+  isLoadingStories?: boolean;
   runningStage: string | null;
   gitConnections?: GitConnection[];
   onRunStage: (
@@ -245,10 +249,23 @@ interface InitiativeDetailProps {
   onDelete?: () => void;
 }
 
-export function InitiativeDetail({ initiative, jobs, stories = [], runningStage, gitConnections = [], onRunStage, onApprove, onRollbackToStage, onDelete }: InitiativeDetailProps) {
+export function InitiativeDetail({ initiative, jobs, stories = [], isLoadingStories = false, runningStage, gitConnections = [], onRunStage, onApprove, onRollbackToStage, onDelete }: InitiativeDetailProps) {
   const stageStatus = initiative.stage_status || initiative.status || "draft";
   const macroIdx = getMacroStageIndex(stageStatus);
   const actions = getAvailableActions(stageStatus);
+  const failedJobsCount = jobs.filter((j) => j.status === "failed").length;
+  const shouldOpenAdvanced = failedJobsCount > 0 || stageStatus === "architecting";
+  const [advancedOpen, setAdvancedOpen] = useState<boolean>(shouldOpenAdvanced);
+  const prevInitiativeIdRef = useRef<string>(initiative.id);
+
+  useEffect(() => {
+    if (prevInitiativeIdRef.current !== initiative.id) {
+      prevInitiativeIdRef.current = initiative.id;
+      setAdvancedOpen(shouldOpenAdvanced);
+    } else if (shouldOpenAdvanced) {
+      setAdvancedOpen(true);
+    }
+  }, [initiative.id, shouldOpenAdvanced]);
   const liveExecution = parseRecord(initiative.execution_progress) as ExecutionProgressData | null;
   const liveTraceLabel = runningStage === "execution"
     ? liveExecution?.current_subtask_description || liveExecution?.current_file || null
@@ -579,11 +596,6 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
             </div>
             {initiative.description && <p className="text-sm text-muted-foreground line-clamp-2 break-words">{initiative.description}</p>}
           </div>
-          <PipelineGraphView
-            currentMacroIndex={macroIdx}
-            runningStage={runningStage}
-            onRollbackToStage={onRollbackToStage}
-          />
           {/* Approval timestamps + PR link */}
           <div className="flex gap-3 mt-2 text-[10px] text-muted-foreground flex-wrap">
             {initiative.approved_at_discovery && (
@@ -804,7 +816,7 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
       </Dialog>
 
       {/* Outcome Card — product-level status */}
-      <InitiativeOutcomeCard initiative={initiative} />
+      <InitiativeOutcomeCard initiative={initiative} jobs={jobs} runningStage={runningStage} />
 
       {/* Running indicator */}
       {runningStage && runningStage !== "approve" && runningStage !== "reject" && (
@@ -812,8 +824,11 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
           <CardContent className="p-4 flex items-center gap-3">
             <Loader2 className="h-5 w-5 animate-spin text-primary shrink-0" />
             <div>
-            <p className="text-sm font-medium">
+              <p className="text-sm font-medium">
+                {runningStage === "comprehension" && "IA analisando sua ideia e preparando a arquitetura..."}
                 {runningStage === "discovery" && "IA analisando ideia, mercado e viabilidade..."}
+                {runningStage === "opportunity_discovery" && "IA mapeando oportunidades de mercado..."}
+                {runningStage === "architecture" && "Projetando arquitetura técnica em 5 camadas..."}
                 {runningStage === "squad_formation" && "Montando squad ideal de agentes..."}
                 {runningStage === "planning" && "Gerando PRD → Arquitetura → Stories..."}
                 {runningStage === "execution" && "Agentes executando subtasks automaticamente..."}
@@ -824,7 +839,7 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
                 {runningStage === "preventive_validation" && "🛡️ Validação Preventiva da Arquitetura..."}
                 {runningStage === "publish" && "Criando branch, commitando artefatos e abrindo PR..."}
                 {runningStage === "deploy_vercel" && "🚀 Publicando app na nuvem gerenciada..."}
-                {!["discovery","squad_formation","planning","execution","validation","deep_validation","drift_detection","runtime_validation","preventive_validation","publish","deploy_vercel"].includes(runningStage || "") && `Executando ${runningStage}...`}
+                {!["comprehension","discovery","opportunity_discovery","architecture","squad_formation","planning","execution","validation","deep_validation","drift_detection","runtime_validation","preventive_validation","publish","deploy_vercel"].includes(runningStage || "") && `Executando ${runningStage}...`}
               </p>
               <p className="text-xs text-muted-foreground">
                 {runningStage === "planning" ? "Isso pode levar ~2 minutos." :
@@ -847,31 +862,17 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
         </Card>
       )}
 
-      {/* Readiness Evaluation (Phase 4) */}
-      <ReadinessPanel initiative={initiative} />
-
-      {/* Architecture Subjobs Panel */}
-      <ArchitectureSubjobsPanel
-        initiativeId={initiative.id}
-        jobId={jobs.find((j) => j.stage === "architecture")?.id || null}
+      {/* Live Managed Deploy Card (1-Clique) */}
+      <DeployLiveCard
+        initiative={initiative}
+        jobs={jobs}
+        runningStage={runningStage}
+        onTriggerDirectDeploy={() => onRunStage("deploy_vercel")}
+        onTriggerAutoRepair={handleTriggerAutoRepair}
+        onStatusSettled={handleDeployStatusSettled}
       />
 
-      {/* Execution Progress (real-time) */}
-      <ExecutionProgress initiativeId={initiative.id} stageStatus={stageStatus} />
-
-      {/* CI / Fix Swarm Status */}
-      <CIFixSwarmStatus initiativeId={initiative.id} />
-
-      {/* Architectural Drift Detection */}
-      <ArchitecturalDriftStatus initiativeId={initiative.id} />
-
-      {/* Human Review Panel for escalated artifacts */}
-      <ArtifactReviewPanel initiativeId={initiative.id} />
-
-      {/* Runtime Validation (tsc + vite build) */}
-      <RuntimeValidationStatus executionProgress={initiative.execution_progress} initiativeId={initiative.id} />
-
-      {/* Repo & Deploy Actions */}
+      {/* Repo & Deploy Actions (optional GitHub export summary) */}
       {repoUrl && (
         <Card className="border-border/50">
           <CardContent className="p-4">
@@ -915,15 +916,11 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
         </Card>
       )}
 
-      {/* Live Managed Deploy Card */}
-      <DeployLiveCard
-        initiative={initiative}
-        jobs={jobs}
-        runningStage={runningStage}
-        onTriggerDirectDeploy={() => onRunStage("deploy_vercel")}
-        onTriggerAutoRepair={handleTriggerAutoRepair}
-        onStatusSettled={handleDeployStatusSettled}
-      />
+      {/* Code & Live Preview */}
+      <InitiativeCodePreview initiativeId={initiative.id} organizationId={initiative.organization_id} />
+
+      {/* Human Review Panel for escalated artifacts */}
+      <ArtifactReviewPanel initiativeId={initiative.id} />
 
       {/* Runtime Intelligence Card */}
       {getMacroStageIndex(stageStatus) >= 27 && stageStatus !== "completed" && (
@@ -965,7 +962,6 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
                 { key: "evolving_system", label: "Evoluindo Sistema", icon: "⚡", active: true },
                 { key: "system_evolved", label: "Sistema Evoluído", icon: "⚡" },
               ];
-              const currentIdx = runtimeStages.findIndex(s => s.key === stageStatus);
               const visiblePhases = [
                 { label: "Observability", icon: "📡", keys: ["observability_ready", "observing_product", "product_observed"] },
                 { label: "Analytics", icon: "📊", keys: ["analytics_ready", "analyzing_product_metrics", "product_metrics_analyzed"] },
@@ -987,7 +983,6 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
                       const phaseLastIdx = runtimeStages.length - 1 - [...runtimeStages].reverse().findIndex(s => phase.keys.includes(s.key));
                       const isCurrent = phase.keys.includes(stageStatus);
                       const isDone = phaseLastIdx < phaseCurrentIdx && phaseFirstIdx >= 0;
-                      const isPending = phaseFirstIdx > phaseCurrentIdx;
                       return (
                         <div key={phase.label} className={`text-center p-1.5 rounded-md border text-[10px] ${
                           isCurrent ? "border-success/50 bg-success/10 text-success" :
@@ -1007,15 +1002,6 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
             })()}
           </CardContent>
         </Card>
-      )}
-      <RepairEvidenceCard initiativeId={initiative.id} />
-
-      {/* Repair Routing */}
-      <RepairRoutingCard initiativeId={initiative.id} />
-
-      {/* Build Health Report */}
-      {isBuildHealthReport(publishOutputs?.health_report) && (
-        <BuildHealthReport report={publishOutputs.health_report} />
       )}
 
       {/* Discovery Results */}
@@ -1131,7 +1117,11 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
           </CardHeader>
           <CardContent>
             {stories.length === 0 ? (
-              <p className="text-xs text-muted-foreground py-4 text-center">Carregando stories...</p>
+              <p className="text-xs text-muted-foreground py-4 text-center">
+                {isLoadingStories
+                  ? "Carregando stories..."
+                  : "Nenhuma story gerada ainda — elas serão criadas automaticamente na etapa de Planning."}
+              </p>
             ) : (
             <div className="space-y-3">
               {stories.map((story) => {
@@ -1194,70 +1184,156 @@ export function InitiativeDetail({ initiative, jobs, stories = [], runningStage,
         </Card>
       )}
 
-      {/* Product Metrics */}
-      <InitiativeObservabilityCard initiativeId={initiative.id} />
-
-      {/* Project Brain */}
-      <Card className="border-border/50">
-        <CardHeader className="pb-2">
-          <CardTitle className="text-sm font-display flex items-center gap-2">
-            <Brain className="h-4 w-4 text-muted-foreground" /> Project Brain
-          </CardTitle>
-        </CardHeader>
-        <CardContent>
-          <ProjectBrainPanel initiativeId={initiative.id} />
-        </CardContent>
-      </Card>
-
-      {/* Chain-of-Agents Timeline */}
-      <AgentMessagesTimeline initiativeId={initiative.id} />
-
-      {/* Code Preview */}
-      <InitiativeCodePreview initiativeId={initiative.id} organizationId={initiative.organization_id} />
-
-      {/* Jobs History */}
-      {jobs.length > 0 && (
-        <Card className="border-border/50">
-          <CardHeader className="pb-2">
-            <CardTitle className="text-sm font-display flex items-center gap-2">
-              <Clock className="h-4 w-4 text-muted-foreground" /> Jobs (Rastreabilidade)
-            </CardTitle>
-          </CardHeader>
-          <CardContent>
-            <div className="space-y-2">
-              {jobs.map((job) => {
-                const jobOutputs = getPublishOutputs(job.outputs);
-                return (
-                <div key={job.id} className="flex items-center justify-between gap-2 text-xs border border-border/30 rounded-lg p-2">
-                  <div className="flex items-center gap-2">
-                    <Badge
-                      variant={job.status === "success" ? "default" : job.status === "failed" ? "destructive" : "secondary"}
-                      className="text-[10px]"
-                    >
-                      {job.status}
-                    </Badge>
-                    <span className="font-medium">{job.stage}</span>
-                    {job.stage === "rework" && (
-                      <span className="text-destructive text-[10px]">⟲ rollback</span>
-                    )}
-                    {job.stage === "publish" && jobOutputs?.repo_url && (
-                      <a href={jobOutputs.repo_url} target="_blank" rel="noopener noreferrer" className="text-primary hover:underline flex items-center gap-0.5">
-                        Repo <ExternalLink className="h-2.5 w-2.5" />
-                      </a>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-3 text-muted-foreground">
-                    {job.duration_ms && <span className="flex items-center gap-0.5"><Clock className="h-3 w-3" />{(job.duration_ms / 1000).toFixed(1)}s</span>}
-                    {job.cost_usd != null && job.cost_usd > 0 && <span className="flex items-center gap-0.5"><DollarSign className="h-3 w-3" />${Number(job.cost_usd).toFixed(4)}</span>}
-                    {job.model && <span>{job.model}</span>}
-                  </div>
+      {/* Heavy internal engineering & diagnostic panels (collapsed by default when healthy, auto-open on failure/architecting) */}
+      <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
+        <Card className={failedJobsCount > 0 ? "border-warning/40 bg-warning/5" : "border-border/50"}>
+          <CollapsibleTrigger asChild>
+            <button
+              type="button"
+              className="w-full flex items-center justify-between gap-3 px-4 py-3 text-left hover:bg-muted/30 transition-colors rounded-lg"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Wrench className="h-4 w-4 text-muted-foreground shrink-0" />
+                <div className="min-w-0">
+                  <p className="text-sm font-display font-medium">Engenharia & Diagnóstico Avançado</p>
+                  <p className="text-[11px] text-muted-foreground truncate">
+                    Grafo do pipeline, readiness, subjobs de arquitetura, project brain, observabilidade e histórico de jobs
+                  </p>
                 </div>
-                );
-              })}
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {failedJobsCount > 0 && (
+                  <Badge variant="destructive" className="text-[10px]">
+                    {failedJobsCount} {failedJobsCount === 1 ? "falha" : "falhas"}
+                  </Badge>
+                )}
+                {jobs.length > 0 && failedJobsCount === 0 && (
+                  <Badge variant="outline" className="text-[10px]">
+                    {jobs.length} {jobs.length === 1 ? "job" : "jobs"}
+                  </Badge>
+                )}
+                {advancedOpen ? (
+                  <ChevronDown className="h-4 w-4 text-muted-foreground" />
+                ) : (
+                  <ChevronRight className="h-4 w-4 text-muted-foreground" />
+                )}
+              </div>
+            </button>
+          </CollapsibleTrigger>
+          <CollapsibleContent className="px-4 pb-4 space-y-4">
+            <Separator />
+
+            {/* Pipeline Graph */}
+            <div className="space-y-1.5">
+              <p className="text-xs font-medium text-muted-foreground">Pipeline de Entrega</p>
+              <PipelineGraphView
+                currentMacroIndex={macroIdx}
+                runningStage={runningStage}
+                onRollbackToStage={onRollbackToStage}
+              />
             </div>
-          </CardContent>
+
+            {/* Readiness Evaluation */}
+            <ReadinessPanel initiative={initiative} />
+
+            {/* Architecture Subjobs Panel */}
+            <ArchitectureSubjobsPanel
+              initiativeId={initiative.id}
+              jobId={jobs.find((j) => j.stage === "architecture")?.id || null}
+            />
+
+            {/* Execution Progress (real-time) */}
+            <ExecutionProgress initiativeId={initiative.id} stageStatus={stageStatus} />
+
+            {/* CI / Fix Swarm Status */}
+            <CIFixSwarmStatus initiativeId={initiative.id} />
+
+            {/* Architectural Drift Detection */}
+            <ArchitecturalDriftStatus initiativeId={initiative.id} />
+
+            {/* Runtime Validation (tsc + vite build) */}
+            <RuntimeValidationStatus executionProgress={initiative.execution_progress} initiativeId={initiative.id} />
+
+            {/* Repair Evidence & Routing */}
+            <RepairEvidenceCard initiativeId={initiative.id} />
+            <RepairRoutingCard initiativeId={initiative.id} />
+
+            {/* Build Health Report */}
+            {isBuildHealthReport(publishOutputs?.health_report) && (
+              <BuildHealthReport report={publishOutputs.health_report} />
+            )}
+
+            {/* Product Metrics / Observability */}
+            <InitiativeObservabilityCard initiativeId={initiative.id} />
+
+            {/* Project Brain */}
+            <Card className="border-border/50">
+              <CardHeader className="pb-2">
+                <CardTitle className="text-sm font-display flex items-center gap-2">
+                  <Brain className="h-4 w-4 text-muted-foreground" /> Project Brain
+                </CardTitle>
+              </CardHeader>
+              <CardContent>
+                <ProjectBrainPanel initiativeId={initiative.id} />
+              </CardContent>
+            </Card>
+
+            {/* Chain-of-Agents Timeline */}
+            <AgentMessagesTimeline initiativeId={initiative.id} />
+
+            {/* Jobs History */}
+            {jobs.length > 0 && (
+              <Card className="border-border/50">
+                <CardHeader className="pb-2">
+                  <CardTitle className="text-sm font-display flex items-center gap-2">
+                    <Clock className="h-4 w-4 text-muted-foreground" /> Jobs (Rastreabilidade)
+                  </CardTitle>
+                </CardHeader>
+                <CardContent>
+                  <div className="space-y-2">
+                    {jobs.map((job) => {
+                      const jobOutputs = getPublishOutputs(job.outputs);
+                      return (
+                        <div key={job.id} className="space-y-1 text-xs border border-border/30 rounded-lg p-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <Badge
+                                variant={job.status === "success" ? "default" : job.status === "failed" ? "destructive" : "secondary"}
+                                className="text-[10px]"
+                              >
+                                {job.status}
+                              </Badge>
+                              <span className="font-medium">{job.stage}</span>
+                              {job.stage === "rework" && (
+                                <span className="text-destructive text-[10px]">⟲ rollback</span>
+                              )}
+                              {job.stage === "publish" && jobOutputs?.repo_url && (
+                                <a href={jobOutputs.repo_url} target="_blank" rel="noopener noreferrer" className="text-primary hover:underline flex items-center gap-0.5">
+                                  Repo <ExternalLink className="h-2.5 w-2.5" />
+                                </a>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-3 text-muted-foreground">
+                              {job.duration_ms && <span className="flex items-center gap-0.5"><Clock className="h-3 w-3" />{(job.duration_ms / 1000).toFixed(1)}s</span>}
+                              {job.cost_usd != null && job.cost_usd > 0 && <span className="flex items-center gap-0.5"><DollarSign className="h-3 w-3" />${Number(job.cost_usd).toFixed(4)}</span>}
+                              {job.model && <span>{job.model}</span>}
+                            </div>
+                          </div>
+                          {job.status === "failed" && job.error && (
+                            <p className="text-[11px] text-destructive font-mono break-words pt-0.5">
+                              {job.error.length > 260 ? `${job.error.slice(0, 257)}...` : job.error}
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </CardContent>
+              </Card>
+            )}
+          </CollapsibleContent>
         </Card>
-      )}
+      </Collapsible>
     </div>
   );
 }

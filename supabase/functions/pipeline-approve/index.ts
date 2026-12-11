@@ -32,7 +32,7 @@ Deno.serve(async (req) => {
     opportunity_discovered: { field: "approved_at_discovery", nextStatus: "analyzing_market_signals" },
     market_signals_analyzed: { field: "approved_at_discovery", nextStatus: "validating_product" },
     product_validated: { field: "approved_at_discovery", nextStatus: "strategizing_revenue" },
-    revenue_strategized: { field: "approved_at_discovery", nextStatus: "discovered" },
+    revenue_strategized: { field: "approved_at_discovery", nextStatus: "architecture_ready" },
     // Legacy Venture Intelligence status keys mapped safely forward
     market_signals_analyzing: { field: "approved_at_discovery", nextStatus: "market_signals_analyzed" },
     product_validating: { field: "approved_at_discovery", nextStatus: "product_validated" },
