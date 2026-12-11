@@ -3,6 +3,7 @@ import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { authenticateWithRateLimit } from "../_shared/auth.ts";
 import { assertSafeExternalUrl } from "../_shared/url-safety.ts";
 import { scrapeCanonSource } from "./scrape.ts";
+import { getCanonSyncStatus } from "../_shared/canon-sync-status.ts";
 import { getAIConfig } from "../_shared/ai-client.ts";
 import { logSecurityAudit, resolveAndValidateOrg } from "../_shared/security-audit.ts";
 import {
@@ -471,7 +472,7 @@ async function completeSyncRun(
   notes: string, lifecycleState: string = "candidate_generated"
 ) {
   await supabase.from("canon_source_sync_runs").update({
-    sync_status: found > 0 ? "completed" : "completed_empty",
+    sync_status: getCanonSyncStatus(found, lifecycleState),
     lifecycle_state: lifecycleState,
     candidates_found: found,
     candidates_accepted: accepted,

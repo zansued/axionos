@@ -4,6 +4,7 @@ import { assertSafeExternalUrl } from "../_shared/url-safety.ts";
 import { callAI } from "../_shared/ai-client.ts";
 import { safeParseAIJson } from "../_shared/text-encoding.ts";
 import { readFirecrawlResponse } from "../_shared/firecrawl-response.ts";
+import { getCanonSyncStatus } from "../_shared/canon-sync-status.ts";
 
 /**
  * Canon Scheduled Pipeline — Cron-safe edge function
@@ -584,13 +585,13 @@ async function completeSyncRun(
   notes: string, lifecycleState: string
 ) {
   await sb.from("canon_source_sync_runs").update({
-    sync_status: found > 0 ? "completed" : "completed_empty",
+    sync_status: getCanonSyncStatus(found, lifecycleState),
     lifecycle_state: lifecycleState,
     candidates_found: found,
     candidates_accepted: accepted,
     candidates_rejected: rejected,
-    documents_fetched: 1,
-    chunks_created: 1,
+    documents_fetched: lifecycleState === "failed" ? 0 : 1,
+    chunks_created: lifecycleState === "failed" ? 0 : 1,
     duplicates_skipped: rejected,
     sync_notes: notes,
     completed_at: new Date().toISOString(),
