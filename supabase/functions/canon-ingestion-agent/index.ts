@@ -2,6 +2,7 @@ import { createClient } from "npm:@supabase/supabase-js@2";
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { authenticateWithRateLimit } from "../_shared/auth.ts";
 import { assertSafeExternalUrl } from "../_shared/url-safety.ts";
+import { scrapeCanonSource } from "./scrape.ts";
 import { getAIConfig } from "../_shared/ai-client.ts";
 import { logSecurityAudit, resolveAndValidateOrg } from "../_shared/security-audit.ts";
 import {
@@ -122,58 +123,23 @@ Deno.serve(async (req) => {
 
         try {
           console.log(`Scraping source: ${source.source_url}`);
-          await serviceClient.from("canon_sources").update({ ingestion_lifecycle_state: "fetched" }).eq("id", source_id).eq("organization_id", orgId);
-          await serviceClient.from("canon_source_sync_runs").update({ lifecycle_state: "fetched" }).eq("id", syncRun.id).eq("organization_id", orgId);
-
-          // Progressive scrape attempts: fast → standard → minimal
-          const scrapeStrategies = [
-            { formats: ["markdown"], onlyMainContent: true, timeout: 30000, waitFor: 0, label: "fast" },
-            { formats: ["markdown"], onlyMainContent: true, timeout: 60000, waitFor: 3000, label: "standard" },
-            { formats: ["markdown"], onlyMainContent: false, timeout: 90000, waitFor: 0, label: "minimal" },
-          ];
-
-          let scrapeData: any = null;
-          let scrapeSuccess = false;
-
-          for (const strategy of scrapeStrategies) {
-            console.log(`[canon-ingestion] Trying scrape strategy: ${strategy.label}`);
-            try {
-              const scrapeResp = await fetch(`${FIRECRAWL_URL}/v1/scrape`, {
-                method: "POST",
-                headers: {
-                  Authorization: `Bearer ${FIRECRAWL_API_KEY}`,
-                  "Content-Type": "application/json",
-                },
-                body: JSON.stringify({
-                  url: safeSourceUrl,
-                  formats: strategy.formats,
-                  onlyMainContent: strategy.onlyMainContent,
-                  timeout: strategy.timeout,
-                  ...(strategy.waitFor > 0 ? { waitFor: strategy.waitFor } : {}),
-                }),
-              });
-
-              scrapeData = await scrapeResp.json();
-              if (scrapeResp.ok && (scrapeData.data?.markdown || scrapeData.markdown)) {
-                console.log(`[canon-ingestion] Strategy "${strategy.label}" succeeded`);
-                scrapeSuccess = true;
-                break;
-              }
-              console.warn(`[canon-ingestion] Strategy "${strategy.label}" failed: ${scrapeData.error || scrapeResp.status}`);
-            } catch (fetchErr) {
-              console.warn(`[canon-ingestion] Strategy "${strategy.label}" threw: ${fetchErr.message}`);
-            }
-          }
-
-          if (!scrapeSuccess) {
-            const errMsg = scrapeData?.error || "All scrape strategies timed out";
-            console.error("All Firecrawl strategies exhausted:", errMsg);
+          const scrape = await scrapeCanonSource({ baseUrl: FIRECRAWL_URL, apiKey: FIRECRAWL_API_KEY }, safeSourceUrl);
+          if (!scrape.success) {
+            const errMsg = `HTTP ${scrape.status}: ${scrape.details}`;
+            console.error("[canon-ingestion] Firecrawl failed:", errMsg);
             await serviceClient.from("canon_sources").update({ ingestion_lifecycle_state: "failed" }).eq("id", source_id).eq("organization_id", orgId);
             await completeSyncRun(serviceClient, syncRun.id, source_id, orgId, 0, 0, 0, 0, 0, 0, `Firecrawl: ${errMsg}`, "failed");
-            return errorResponse(`Scrape failed after retries: ${errMsg}`, 502, req);
+            return jsonResponse({
+              error: scrape.status === 404
+                ? "O serviço Firecrawl retornou HTTP 404. Verifique o endereço e o encaminhamento de /v1/scrape na instância hospedada."
+                : `Falha ao consultar o Firecrawl: ${errMsg}`,
+              status: scrape.status, details: scrape.details, code: scrape.code,
+              retryable: scrape.retryable, sync_run_id: syncRun.id,
+            }, scrape.status === 429 ? 429 : 502, req);
           }
-
-          const markdown = scrapeData.data?.markdown || scrapeData.markdown || "";
+          const markdown = scrape.markdown;
+          await serviceClient.from("canon_sources").update({ ingestion_lifecycle_state: "fetched" }).eq("id", source_id).eq("organization_id", orgId);
+          await serviceClient.from("canon_source_sync_runs").update({ lifecycle_state: "fetched" }).eq("id", syncRun.id).eq("organization_id", orgId);
 
           await serviceClient.from("canon_sources").update({ ingestion_lifecycle_state: "parsed" }).eq("id", source_id).eq("organization_id", orgId);
           await serviceClient.from("canon_source_sync_runs").update({ lifecycle_state: "parsed", documents_fetched: 1 }).eq("id", syncRun.id).eq("organization_id", orgId);

@@ -1,6 +1,7 @@
 import { bootstrapPipeline } from "../_shared/pipeline-bootstrap.ts";
 import { jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { assertSafeExternalUrl } from "../_shared/url-safety.ts";
+import { readFirecrawlResponse } from "../_shared/firecrawl-response.ts";
 import { callAI } from "../_shared/ai-client.ts";
 import { pipelineLog, updateInitiative, createJob, completeJob, failJob } from "../_shared/pipeline-helpers.ts";
 
@@ -49,13 +50,11 @@ Deno.serve(async (req) => {
               onlyMainContent: true,
             }),
           });
-          if (scrapeResp.ok) {
-            const scrapeData = await scrapeResp.json();
+          {
+            const scrapeData = await readFirecrawlResponse(scrapeResp);
             const md = scrapeData?.data?.markdown || scrapeData?.markdown || "";
             referenceContent = md.slice(0, 8000);
             console.log(`Scraped ${referenceContent.length} chars from reference URL`);
-          } else {
-            console.warn("Firecrawl scrape failed:", scrapeResp.status);
           }
         } catch (scrapeErr) {
           console.warn("Firecrawl scrape error:", scrapeErr);

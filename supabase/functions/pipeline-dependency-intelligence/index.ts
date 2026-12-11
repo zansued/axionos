@@ -7,6 +7,7 @@ import { bootstrapPipeline } from "../_shared/pipeline-bootstrap.ts";
 import { jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { pipelineLog, updateInitiative, createJob, completeJob, failJob } from "../_shared/pipeline-helpers.ts";
 import { upsertNode, recordError } from "../_shared/brain-helpers.ts";
+import { readFirecrawlResponse } from "../_shared/firecrawl-response.ts";
 
 // ═══════════════════════════════════════════════
 // TYPES
@@ -159,8 +160,8 @@ async function researchDependency(
         signal: AbortSignal.timeout(15000),
       });
 
-      if (res.ok) {
-        const data = await res.json();
+      {
+        const data = await readFirecrawlResponse<{ data?: Array<{ markdown?: string }> }>(res);
         const results = data.data || [];
         for (const r of results) {
           if (r.markdown) {
@@ -168,8 +169,8 @@ async function researchDependency(
           }
         }
       }
-    } catch {
-      // Continue with partial data
+    } catch (error: unknown) {
+      console.warn("Firecrawl dependency research failed:", error instanceof Error ? error.message : "Unknown failure");
     }
   }
 

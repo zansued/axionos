@@ -19,6 +19,7 @@ import { useCanonEvolutionEngine } from "@/hooks/useCanonEvolutionEngine";
 import { useSourceDiscoveryAgent, type DiscoveryCandidate } from "@/hooks/useSourceDiscoveryAgent";
 import { INGESTION_LIFECYCLE_LABELS } from "@/lib/canon/canon-types";
 import type { IngestionLifecycleState } from "@/lib/canon/canon-types";
+import { getIngestionError } from "@/lib/canon/ingestion-error";
 
 interface CanonIngestionPanelProps {
   sources: any[];
@@ -75,7 +76,7 @@ export function CanonIngestionPanel({ sources, syncRuns, onRefresh, onNavigateTo
       const { data, error } = await supabase.functions.invoke("canon-ingestion-agent", {
         body: { action: "seed_sources", organization_id: currentOrg.id },
       });
-      if (error) throw error;
+      if (error) throw await getIngestionError(error);
       toast({ title: "Fontes Adicionadas", description: `${data.sources_created} fontes de conhecimento adicionadas.` });
       onRefresh();
     } catch (err: any) {
@@ -92,7 +93,7 @@ export function CanonIngestionPanel({ sources, syncRuns, onRefresh, onNavigateTo
       const { data, error } = await supabase.functions.invoke("canon-ingestion-agent", {
         body: { action: "ingest_source", organization_id: currentOrg.id, source_id: sourceId },
       });
-      if (error) throw error;
+      if (error) throw await getIngestionError(error);
       toast({
         title: "Ingestão Concluída",
         description: `${sourceName}: ${data.candidates_created || 0} novos padrões extraídos.`,
@@ -102,6 +103,7 @@ export function CanonIngestionPanel({ sources, syncRuns, onRefresh, onNavigateTo
       toast({ title: "Falha na Ingestão", description: err.message, variant: "destructive" });
     } finally {
       setIngesting(null);
+      onRefresh();
     }
   };
 
@@ -136,6 +138,7 @@ export function CanonIngestionPanel({ sources, syncRuns, onRefresh, onNavigateTo
     setIngestingAll(true);
     let totalCreated = 0;
     let processed = 0;
+    const failures: string[] = [];
     try {
       // Phase 1: Ingest all sources
       for (const src of active) {
@@ -143,12 +146,15 @@ export function CanonIngestionPanel({ sources, syncRuns, onRefresh, onNavigateTo
           const { data, error } = await supabase.functions.invoke("canon-ingestion-agent", {
             body: { action: "ingest_source", organization_id: currentOrg.id, source_id: src.id },
           });
+          if (error) throw await getIngestionError(error);
+          if (data?.error) throw new Error(data.error);
           if (!error && data) {
             totalCreated += data.candidates_created || 0;
           }
           processed++;
         } catch (err: any) {
           console.error(`Ingestion failed for ${src.source_name}:`, err.message);
+          failures.push(`${src.source_name}: ${err.message}`);
           processed++;
         }
         if (processed < active.length) {
@@ -174,8 +180,11 @@ export function CanonIngestionPanel({ sources, syncRuns, onRefresh, onNavigateTo
       }
 
       toast({
-        title: "Pipeline Completo Concluído",
-        description: `Ingestão: ${totalCreated} candidatos de ${processed} fontes. Revisão: ${reviewInfo.approved || 0} aprovados. Promoção: ${promoInfo.promoted || 0} ao Canon.`,
+        title: failures.length > 0 ? "Ingestão com falhas" : "Pipeline Completo Concluído",
+        description: failures.length > 0
+          ? `${failures.length} de ${processed} fontes falharam. ${totalCreated} candidatos criados. ${failures[0]}`
+          : `Ingestão: ${totalCreated} candidatos de ${processed} fontes. Revisão: ${reviewInfo.approved || 0} aprovados. Promoção: ${promoInfo.promoted || 0} ao Canon.`,
+        variant: failures.length > 0 ? "destructive" : "default",
       });
       onRefresh();
     } catch (err: any) {

@@ -3,6 +3,7 @@ import { requireCronOrServiceRole } from "../_shared/auth.ts";
 import { assertSafeExternalUrl } from "../_shared/url-safety.ts";
 import { callAI } from "../_shared/ai-client.ts";
 import { safeParseAIJson } from "../_shared/text-encoding.ts";
+import { readFirecrawlResponse } from "../_shared/firecrawl-response.ts";
 
 /**
  * Canon Scheduled Pipeline — Cron-safe edge function
@@ -111,17 +112,18 @@ Deno.serve(async (req) => {
               body: JSON.stringify({ url: safeSourceUrl, formats: ["markdown"], timeout: 30000 }),
             });
 
-            if (!scrapeResp.ok) {
-              const errText = await scrapeResp.text();
-              console.error(`[cron] Scrape failed for ${src.source_name}: ${errText}`);
+            let markdown: string;
+            try {
+              const scrapeData = await readFirecrawlResponse(scrapeResp);
+              markdown = scrapeData.data?.markdown || scrapeData.markdown || "";
+            } catch (error: unknown) {
+              const details = error instanceof Error ? error.message : "Firecrawl request failed";
+              console.error(`[cron] Scrape failed for ${src.source_name}: ${details}`);
               if (syncRun?.id) {
-                await completeSyncRun(sb, syncRun.id, src.id, 0, 0, 0, `Scrape failed: ${scrapeResp.status}`, "failed");
+                await completeSyncRun(sb, syncRun.id, src.id, 0, 0, 0, details, "failed");
               }
               continue;
             }
-
-            const scrapeData = await scrapeResp.json();
-            const markdown = scrapeData?.data?.markdown || "";
 
             if (!markdown || markdown.length < 50) {
               console.log(`[cron] No meaningful content from ${src.source_name}`);

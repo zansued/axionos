@@ -9,6 +9,7 @@ import { handleCors, errorResponse, notFoundOrForbiddenResponse } from "../_shar
 import { authenticateWithRateLimit, requireOrgMembership } from "../_shared/auth.ts";
 import { assertSafeExternalUrl, isValidUuid } from "../_shared/url-safety.ts";
 import { decryptSecret } from "../_shared/token-crypto.ts";
+import { readFirecrawlResponse } from "../_shared/firecrawl-response.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -221,13 +222,11 @@ Deno.serve(async (req) => {
                   onlyMainContent: true,
                 }),
               });
-              if (scrapeResp.ok) {
-                const scrapeData = await scrapeResp.json();
+              {
+                const scrapeData = await readFirecrawlResponse(scrapeResp);
                 const md = scrapeData?.data?.markdown || scrapeData?.markdown || "";
                 referenceContent = md.slice(0, 8000);
                 console.log(`Scraped ${referenceContent.length} chars from reference URL`);
-              } else {
-                console.warn("Firecrawl scrape failed:", scrapeResp.status);
               }
             } catch (scrapeErr) {
               console.warn("Firecrawl scrape error:", scrapeErr);

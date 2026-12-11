@@ -3,6 +3,7 @@
 import { bootstrapPipeline } from "../_shared/pipeline-bootstrap.ts";
 import { jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { assertSafeExternalUrl } from "../_shared/url-safety.ts";
+import { readFirecrawlResponse } from "../_shared/firecrawl-response.ts";
 import { callAI } from "../_shared/ai-client.ts";
 import { pipelineLog, updateInitiative, createJob, completeJob, failJob } from "../_shared/pipeline-helpers.ts";
 import { generateBrainContext, upsertNode, addEdge, recordDecision } from "../_shared/brain-helpers.ts";
@@ -44,8 +45,7 @@ async function scrapeReference(url: string): Promise<string> {
       headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
       body: JSON.stringify({ url: safeUrl, formats: ["markdown"], onlyMainContent: true }),
     });
-    if (!resp.ok) return "";
-    const data = await resp.json();
+    const data = await readFirecrawlResponse(resp);
     return (data?.data?.markdown || data?.markdown || "").slice(0, 8000);
   } catch (err) {
     console.warn("scrapeReference skipped/failed:", err instanceof Error ? err.message : String(err));

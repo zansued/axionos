@@ -5,6 +5,7 @@ import { bootstrapPipeline } from "../_shared/pipeline-bootstrap.ts";
 import { jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { pipelineLog, updateInitiative, createJob, completeJob, failJob } from "../_shared/pipeline-helpers.ts";
 import { upsertNode, recordError } from "../_shared/brain-helpers.ts";
+import { readFirecrawlResponse } from "../_shared/firecrawl-response.ts";
 
 // ═══════════════════════════════════════════════
 // TYPES
@@ -119,13 +120,15 @@ async function researchPackage(pkg: string, driftType: string): Promise<Ecosyste
         body: JSON.stringify({ query: q, limit: 3, scrapeOptions: { formats: ["markdown"] } }),
         signal: AbortSignal.timeout(15000),
       });
-      if (res.ok) {
-        const data = await res.json();
+      {
+        const data = await readFirecrawlResponse<{ data?: Array<{ markdown?: string }> }>(res);
         for (const r of data.data || []) {
           if (r.markdown) content += r.markdown.slice(0, 400) + "\n---\n";
         }
       }
-    } catch { /* continue */ }
+    } catch (error: unknown) {
+      console.warn("Firecrawl ecosystem research failed:", error instanceof Error ? error.message : "Unknown failure");
+    }
   }
 
   const lower = content.toLowerCase();
